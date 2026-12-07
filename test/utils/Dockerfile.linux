@@ -16,12 +16,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 #
 #   Beyond the CI list: rsync stages the working tree into the build volume, curl and unzip install
 #   bun, and psmisc supplies the killall that test/cleanup.sh uses to reap fastProgram and
-#   proxyServer. Ubuntu's base image has none of them, and a missing killall leaves those two
-#   holding their listening ports for the rest of the run.
+#   proxyServer. python3 runs the proxy tests' backends; the CI runner has it preinstalled, and
+#   without it those tests skip. Ubuntu's base image has none of them, and a missing killall leaves
+#   fastProgram and proxyServer holding their listening ports for the rest of the run.
 #
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc build-essential libc6-dev openssl libssl-dev libfcgi-dev \
-        ca-certificates curl unzip rsync git psmisc procps \
+        ca-certificates curl unzip rsync git psmisc procps python3 \
     && rm -rf /var/lib/apt/lists/*
 
 #

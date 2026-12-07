@@ -177,7 +177,7 @@ MAIN(appweb, int argc, char **argv, char **envp)
                 mprLog("error appweb", 0, "Cannot change directory to %s", app->home);
                 exit(4);
             }
-            //  The default route was created before the chdir, so give it the new directory as an absolute path
+            // The default route was created before the chdir, so give it the new directory as an absolute path
             app->home = mprGetCurrentPath();
             httpSetRouteHome(httpGetDefaultRoute(0), app->home);
 
@@ -306,11 +306,9 @@ MAIN(appweb, int argc, char **argv, char **envp)
 
 #if ME_UNIX_LIKE
     /*
-        Sweep up any child left behind, but only when this process leads its own process group.
-        kill(0, sig) signals every process in the group, which normally includes the shell, make or
-        CI runner that started us. When we lead the group, daemonised or started under setsid, it
-        holds only us and our descendants. Otherwise skip it: the CGI, FastCGI and proxy handlers
-        each reap the applications they launched when the runtime stops.
+        Sweep up any child left behind, but only when this process leads its own process group: kill(0, sig)
+        would otherwise signal the shell or CI runner that started us. The gateway handlers reap their own
+        applications when the runtime stops.
      */
     if (getpgrp() == getpid()) {
         signal(SIGQUIT, SIG_IGN);
@@ -379,8 +377,8 @@ static int createEndpoints(int argc, char **argv)
 
 
 /*
-    If ME_CONFIG_FILE is defined, use that as the base name for appweb.conf. Otherwise, use
-    "programName.conf". Each location is searched for BASE.json then BASE.conf before the next:
+    If ME_CONFIG_FILE is defined, use that as the base name for appweb.conf. Otherwise, use "programName.conf".
+    Each location is searched for BASE.json then BASE.conf before the next:
 
         Server home (--home, else ME_SERVER_ROOT, which defaults to the current directory)
         EXE/..
@@ -405,9 +403,7 @@ static int findConfigFile(void)
         cchar   *extensions[] = { "json", "conf", 0 };
         int     i;
 
-        /*
-            Search the current directory only when it is the server home.
-         */
+        // Search the current directory only when it is the server home
         dirs[0] = app->home;
         dirs[1] = mprGetPathParent(mprGetAppDir());
         dirs[2] = 0;
@@ -599,7 +595,7 @@ static int writePort()
         return MPR_ERR_CANT_ACCESS;
     }
     path = mprJoinPath(mprGetAppDir(), ".port.log");
-    //  Create a new file rather than write through whatever is already at this name
+    // Create a new file rather than write through whatever is already at this name
     unlink(path);
     if ((fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644)) < 0) {
         mprLog("error appweb", 0, "Could not create port file %s", path);
@@ -619,6 +615,8 @@ static int writePort()
 }
 
 
+#define USER_SIDS 4
+
 /* Check whether unprivileged Windows accounts can replace the service program or directory. */
 static bool writableByUsers(cchar *path)
 {
@@ -626,7 +624,7 @@ static bool writableByUsers(cchar *path)
     ACL                     *dacl;
     ACCESS_ALLOWED_ACE      *ace;
     SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY, nt = SECURITY_NT_AUTHORITY;
-    PSID                    sids[3];
+    PSID                    sids[USER_SIDS];
     DWORD                   writeMask;
     bool                    writable;
     int                     i, j;
@@ -635,14 +633,15 @@ static bool writableByUsers(cchar *path)
         return 0;
     }
     if (dacl == NULL) {
-        //  A null DACL grants everyone full access
+        // A null DACL grants everyone full access
         LocalFree(sd);
         return 1;
     }
     AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &sids[0]);
     AllocateAndInitializeSid(&nt, 1, SECURITY_AUTHENTICATED_USER_RID, 0, 0, 0, 0, 0, 0, 0, &sids[1]);
     AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &sids[2]);
-    //  On a directory, write and append data add entries, and FILE_DELETE_CHILD removes them
+    AllocateAndInitializeSid(&nt, 1, SECURITY_INTERACTIVE_RID, 0, 0, 0, 0, 0, 0, 0, &sids[3]);
+    // On a directory, write and append data add entries, and FILE_DELETE_CHILD removes them
     writeMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | WRITE_DAC |
         WRITE_OWNER | DELETE | GENERIC_WRITE | GENERIC_ALL;
     writable = 0;
@@ -651,30 +650,88 @@ static bool writableByUsers(cchar *path)
             (ace->Header.AceFlags & INHERIT_ONLY_ACE) || !(ace->Mask & writeMask)) {
             continue;
         }
-        for (j = 0; j < 3; j++) {
-            if (EqualSid((PSID) &ace->SidStart, sids[j])) {
+        for (j = 0; j < USER_SIDS; j++) {
+            if (sids[j] && EqualSid((PSID) &ace->SidStart, sids[j])) {
                 writable = 1;
                 break;
             }
         }
     }
-    for (j = 0; j < 3; j++) {
-        FreeSid(sids[j]);
+    for (j = 0; j < USER_SIDS; j++) {
+        if (sids[j]) {
+            FreeSid(sids[j]);
+        }
     }
     LocalFree(sd);
     return writable;
 }
 
 
+static bool routeRunsCgi(HttpRoute *route)
+{
+    HttpStage *handler;
+    MprKey    *kp;
+
+    if (route->handler && smatch(route->handler->name, "cgiHandler")) {
+        return 1;
+    }
+    if (route->extensions) {
+        for (ITERATE_KEYS(route->extensions, kp)) {
+            handler = (HttpStage*) kp->data;
+            if (handler && smatch(handler->name, "cgiHandler")) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+
 /*
-    After configuration, warn about writable executable, configuration, home, and module paths.
+    Add what a route runs as the service: the CGI documents directory and each Action interpreter with its
+    directory. The mime table is shared between routes, so each table is walked once.
+ */
+static void addRoutePaths(MprList *paths, MprList *tables, HttpRoute *route)
+{
+    MprKey  *kp;
+    MprMime *mime;
+    char    *program;
+
+    if (route->documents && routeRunsCgi(route)) {
+        mprAddItem(paths, mprGetAbsPath(route->documents));
+    }
+    if (route->mimeTypes && mprLookupItem(tables, route->mimeTypes) < 0) {
+        mprAddItem(tables, route->mimeTypes);
+        for (ITERATE_KEYS(route->mimeTypes, kp)) {
+            mime = (MprMime*) kp->data;
+            if (mime && mime->program && *mime->program) {
+                if (mprIsPathAbs(mime->program)) {
+                    program = mprGetAbsPath(mime->program);
+                } else {
+                    program = mprSearchPath(mime->program, MPR_SEARCH_EXE, getenv("PATH"), NULL);
+                }
+                if (program) {
+                    mprAddItem(paths, program);
+                    mprAddItem(paths, mprGetPathDir(program));
+                }
+            }
+        }
+    }
+}
+
+
+/*
+    After configuration, warn about writable executable, configuration, home, module, CGI and interpreter paths.
+    FastCGI and proxy applications are not started on Windows.
  */
 static void windowsSecurityChecks(cchar *program)
 {
-    MprList *paths;
-    cchar   *home, *path;
-    char    *dir, *search, *tok;
-    int     next;
+    HttpHost  *host;
+    HttpRoute *route;
+    MprList   *paths, *tables;
+    cchar     *home, *path;
+    char      *dir, *search, *tok;
+    int       next, nextHost, nextRoute;
 
     paths = mprCreateList(0, 0);
     mprAddItem(paths, mprGetAppDir());
@@ -690,7 +747,16 @@ static void windowsSecurityChecks(cchar *program)
     for (dir = stok(search, MPR_SEARCH_SEP, &tok); dir; dir = stok(tok, MPR_SEARCH_SEP, &tok)) {
         mprAddItem(paths, mprGetAbsPath(dir));
     }
-    //  Check each distinct path once: the program directory is often also the module directory
+    tables = mprCreateList(0, 0);
+    for (ITERATE_ITEMS(HTTP->hosts, host, nextHost)) {
+        if (host->defaultRoute) {
+            addRoutePaths(paths, tables, host->defaultRoute);
+        }
+        for (ITERATE_ITEMS(host->routes, route, nextRoute)) {
+            addRoutePaths(paths, tables, route);
+        }
+    }
+    // Check each distinct path once: the program directory is often also the module directory
     for (ITERATE_ITEMS(paths, path, next)) {
         if (mprLookupStringItem(paths, path) == next - 1 && writableByUsers(path)) {
             mprLog("error appweb", 0, "Security risk, %s is writable by non-administrators", path);

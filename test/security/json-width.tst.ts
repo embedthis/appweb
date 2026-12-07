@@ -10,6 +10,14 @@ const HTTP = tget('TM_HTTP') || "127.0.0.1:4100"
 //  Well past ME_MAX_JSON_NODES (4096), and past the ~15-20k where the unfixed server died
 const WIDE = 50 * 1000
 
+/*
+    Every value counts toward LimitRequestFormCount while the document is parsed, so a wide document is refused by
+    that count (413) before the parser's node cap (400) whenever the count is the lower bound. Either is a refusal.
+ */
+function refused(status: number): boolean {
+    return status == 400 || status == 413
+}
+
 //  Comfortably inside the limit -- this must still parse
 const NARROW = 100
 
@@ -31,7 +39,7 @@ async function post(path: string, body: string, contentType: string): Promise<Ht
 
 //  A single top-level key carrying more elements than the limit is rejected
 let http = await post('/post', array(WIDE), 'application/json')
-teq(http.status, 400)
+ttrue(refused(http.status))
 http.close()
 
 /*
@@ -47,7 +55,7 @@ http.close()
 //  Repeat the trigger: one refusal must not leave the server in a state a second one finishes off
 for (let i = 0; i < 3; i++) {
     http = await post('/post', array(WIDE), 'application/json')
-    teq(http.status, 400)
+    ttrue(refused(http.status))
     http.close()
 }
 http = await post('/post', '{"a":"ok"}', 'application/json')
@@ -61,12 +69,12 @@ http.close()
  */
 http = await post('/post', '{' + new Array(12000).fill(0).map((_, i) => `"k${i}":0`).join(',') + '}',
                   'application/json')
-ttrue(http.status == 400 || http.status == 413)
+ttrue(refused(http.status))
 http.close()
 
 //  Nested rather than flat: the same node budget applies whatever shape the elements are in
 http = await post('/post', '{"a":[' + new Array(WIDE / 2).fill('[1]').join(',') + ']}', 'application/json')
-teq(http.status, 400)
+ttrue(refused(http.status))
 http.close()
 
 /*
@@ -75,7 +83,7 @@ http.close()
     bounded, matching how json-depth.tst.ts covers them for depth.
  */
 http = await post('/post', '_encoded_json_=' + array(WIDE), 'application/x-www-form-urlencoded')
-teq(http.status, 400)
+ttrue(refused(http.status))
 http.close()
 
 /*
@@ -87,7 +95,7 @@ http.close()
 http = new Http
 http.get(HTTP + '/post?_encoded_json_=' + array(WIDE))
 await http.finalize()
-ttrue(http.status == 400 || http.status == 413)
+ttrue(refused(http.status))
 http.close()
 
 //  Still serving after the alternate entries too

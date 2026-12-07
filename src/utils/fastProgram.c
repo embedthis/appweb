@@ -542,10 +542,6 @@ static int getArgv(State *state, int *pargc, char ***pargv, int originalArgc, ch
     }
     if (switches == 0) {
         switches = FCGX_GetParam("HTTP_SWITCHES", state->request->envp);
-        if (switches == 0) {
-            // Try lowercase for HTTP/2 compatibility
-            switches = FCGX_GetParam("HTTP_switches", state->request->envp);
-        }
     }
     if (switches) {
         strncpy(sbuf, switches, sizeof(sbuf) - 1);
@@ -691,7 +687,7 @@ static int getPostData(State *state)
     if ((contentLength = FCGX_GetParam("CONTENT_LENGTH", state->request->envp)) != 0) {
         size = atoi(contentLength);
         if (size < 0 || size >= INT_MAX) {
-            error(state, "Bad content length: %ld", size);
+            error(state, "Bad content length: %zd", size);
             return -1;
         }
         limit = size;
@@ -701,7 +697,7 @@ static int getPostData(State *state)
     }
     bufsize = size + 1;
     if ((buf = malloc(bufsize)) == 0) {
-        error(state, "Could not allocate memory to read post data: bufsize %ld", bufsize);
+        error(state, "Could not allocate memory to read post data: bufsize %zd", bufsize);
         return -1;
     }
     len = 0;

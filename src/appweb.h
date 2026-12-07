@@ -162,11 +162,8 @@ extern "C" {
 #define MA_PARSE_NON_SERVER   0x1       /**< Command file being parsed by a utility program */
 
 /*
-    MA_PARSE_PROXY_CLIENT: the directives in this scope configure an outbound TLS client, not a
-    listener. Set inside a <ProxyConfig> block, where the SSL object being built becomes the client
-    side of the reverse-proxy connection to the backend. Verification defaults are chosen by role: a
-    listener does not demand a certificate from arbitrary browsers, but a client must authenticate
-    the server it dials, so the parser has to know which one it is building.
+    MA_PARSE_PROXY_CLIENT: the directives in this scope configure an outbound TLS client, not a listener. Set
+    inside a <ProxyConfig> block. Verification defaults differ by role, so the parser must know which it builds.
  */
 #define MA_PARSE_PROXY_CLIENT 0x2       /**< Directives in scope configure an outbound TLS client */
 
@@ -187,6 +184,7 @@ typedef struct MaState {
     char *configDir;                    /**< Directory containing config file */
     char *filename;                     /**< Config file name */
     char *endpoints;                    /**< Virtual host endpoints */
+    char *block;                        /**< Name of the block directive that opened this state, without the "<" */
     char *data;                         /**< Config data (managed) */
     int lineNumber;                     /**< Current line number */
     int enabled;                        /**< True if the current block is enabled */
@@ -195,6 +193,7 @@ typedef struct MaState {
     struct MaState *prev;               /**< Previous (inherited) state */
     struct MaState *top;                /**< Top level state */
     struct MaState *current;            /**< Current state */
+    MprList *inheritedSsl;              /**< Host TLS configurations a VirtualHost has inherited (top state only) */
 } MaState;
 
 /**
@@ -224,8 +223,8 @@ PUBLIC void maAddDirective(cchar *directive, MaDirective proc);
 /**
     Change the root directory of the process
     @description Calls chroot() and then changes to the new root, so the working directory stays inside the jail.
-        This is the single entry point for both the --chroot option and the Chroot directive. Root can leave a
-        chroot, so a server that has changed root must not continue to serve as root (see #maIsChrooted).
+        Used by both the --chroot option and the Chroot directive. Root can leave a chroot, so a server that has
+        changed root must not continue to serve as root (see #maIsChrooted).
     @param dir Directory to make the new root
     @return Zero if successful, otherwise a negative MPR error code.
     @stability Internal
@@ -277,8 +276,9 @@ PUBLIC char *maGetNextArg(char *s, char **tok);
     @param command Path of the program to execute
     @param argv NULL terminated argument vector, argv[0] being the program name
     @param envp NULL terminated environment vector. May be NULL for an empty environment.
-    @param stdinFd Descriptor to give the child as its standard input. Set to -1 to inherit the server's.
-    @param keepStdio True to keep the server's standard output and error open in the child for debugging
+    @param stdinFd Descriptor to give the child as its standard input. Set to -1 for /dev/null.
+    @param keepStdio True to keep the server's standard output and error open in the child for debugging.
+        Otherwise they are /dev/null.
     @param execErrno Set to the errno of a failed exec, otherwise zero
     @return The child process ID. Otherwise a negative MPR error code, with execErrno set if the exec failed.
     @stability Internal
@@ -339,6 +339,17 @@ PUBLIC int maParseFile(MaState *state, cchar *path);
     @stability Stable
  */
 PUBLIC MaState *maPopState(MaState *state);
+
+/**
+    Check that a closing block directive matches the block it closes
+    @description A block directive records its name in the state it pushes. Every closing directive must call
+        this before popping so that "</Route>" cannot close an "<If>". On a mismatch the error is logged.
+    @param state Current config parse state
+    @param key Closing directive key, e.g. "</Route"
+    @return Zero if the closer matches the open block, otherwise MPR_ERR_BAD_SYNTAX
+    @stability Internal
+ */
+PUBLIC int maCheckBlockClose(MaState *state, cchar *key);
 
 /**
     Push the state
@@ -420,15 +431,51 @@ PUBLIC int maWriteAuthFile(HttpAuth *auth, char *path);
     @param buf Buffer holding the program's output
     @param label Gateway name used in error messages
     @param eof True if the program has finished writing, so an unterminated header block is complete
-    @param location Set to the Location header value. If NULL, a Location header redirects immediately.
+    @param location Set to the Location header value. If NULL, a Location header redirects once the headers are
+        parsed.
     @param declaredLength Set to the Content-Length header value
-    @return True if the headers were parsed or there are none. False if more output is needed or the response is
-        invalid, in which case stream->error is set.
+    @return True if the headers were parsed or there are none. False if more output is needed, the response is
+        invalid (stream->error is set), or the response has already been replaced or finished, in which case the output
+        must be discarded.
     @stability Internal
  */
 PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bool eof, cchar **location,
                                MprOff *declaredLength);
+
+/**
+    Make the environment variable name a CGI or FastCGI program receives
+    @description Join the prefix and key, upper-case the result and map hyphens to underscores, as RFC 3875
+        requires for request header names. Callers must test the result with httpIsCgiVarBlocked before exporting it.
+    @param prefix Prefix to prepend, such as "HTTP_". May be null.
+    @param key Request header, parameter or variable name
+    @return The allocated variable name
+    @stability Internal
+ */
+PUBLIC char *maMakeCgiVarName(cchar *prefix, cchar *key);
+
+/**
+    Check that no two request parameters fold to one CGI variable name
+    @description Reject the request with HTTP 400 if two names collide after CGI normalization.
+    @param stream HttpStream object
+    @param params Request parameters
+    @param prefix Prefix the parameter names are exported with. May be null.
+    @return True if every exported name is distinct, false if the request has been failed
+    @stability Internal
+ */
+PUBLIC bool maCheckCgiParamNames(HttpStream *stream, MprJson *params, cchar *prefix);
+
 #endif
+
+/**
+    Get the Cookie header value a CGI or FastCGI program, or a proxied backend, receives
+    @description Strip the session cookie on authenticated routes or when it identifies a live local session.
+        Forward all other cookies.
+    @param stream HttpStream object
+    @param cookies Cookie request header value. May be null.
+    @return The cookie header value, or null if no cookie remains
+    @stability Internal
+ */
+PUBLIC cchar *maGetGatewayCookies(HttpStream *stream, cchar *cookies);
 
 /*
     Internal module initialization functions
@@ -491,8 +538,8 @@ PUBLIC int httpTestInit(Http *http, MprModule *mp);
 #if ME_COM_TEST || ME_BENCHMARK
 /**
     Initialize the test benchmark handler module
-    @description Initialize the test benchmark handler for performance benchmarking and for the
-        session test fixtures. Available when ME_COM_TEST or ME_BENCHMARK is set.
+    @description Initialize the test benchmark handler for performance benchmarking. Available when ME_COM_TEST or
+        ME_BENCHMARK is set.
     @param http HTTP service object
     @param mp Module object for the test benchmark handler
     @return Zero if successful, otherwise a negative MPR error code

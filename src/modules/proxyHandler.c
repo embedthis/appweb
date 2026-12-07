@@ -36,6 +36,7 @@
 #define PROXY_PACKET_SIZE      8             //  Size of minimal Proxy packet
 
 #define PROXY_Q_SIZE           ((PROXY_PACKET_SIZE + 65535 + 8) * 2)
+#define PROXY_MAX_WAITERS      256           //  Requests that may wait for an app per route, more get a 503
 
 #ifndef PROXY_WAIT_TIMEOUT
 #define PROXY_WAIT_TIMEOUT     (10 * TPS)    //  Time to wait for a proxy
@@ -47,6 +48,14 @@
 
 #ifndef PROXY_PROXY_TIMEOUT
 #define PROXY_PROXY_TIMEOUT    (300 * TPS)   //  Default inactivity time to preserve idle proxy
+#endif
+
+#ifndef PROXY_STOP_GRACE
+#define PROXY_STOP_GRACE       (2 * TPS)     //  Time an app has to exit after SIGTERM before it is sent SIGKILL
+#endif
+
+#ifndef PROXY_STOP_TIMEOUT
+#define PROXY_STOP_TIMEOUT     (10 * TPS)    //  Time at shutdown to wait for SIGKILL to take effect
 #endif
 
 #ifndef PROXY_WATCHDOG_TIMEOUT
@@ -71,8 +80,10 @@ typedef struct Proxy {
     MprTicks proxyTimeout;                  //  Timeout for an idle proxy to be maintained
     MprList *apps;                          //  List of active apps
     MprList *idleApps;                      //  Idle apps
+    MprList *stopping;                      //  Apps sent SIGTERM and not yet reaped
     MprMutex *mutex;                        //  Multithread sync
-    MprCond *cond;                          //  Condition to wait for available app
+    MprList *waiters;                       //  Requests waiting for an app, oldest first
+    MprTicks waitTimeout;                   //  Time a request waits for an app to become available
     HttpLimits *limits;                     //  Proxy connection limits
     MprSsl *ssl;                            //  SSL configuration
     MprEvent *timer;                        //  Timer to check for idle apps
@@ -92,13 +103,24 @@ typedef struct ProxyApp {
     MprSignal *signal;                      // Mpr signal handler for child death
     bool destroy;                           // Must destroy app
     bool destroyed;                         // App has been destroyed
+    bool terminated;                        // App has been sent SIGTERM
     int inUse;                              // In use counter
     int pid;                                // Process ID of the app
     int seqno;                              // App seqno for trace
     uint64 nextID;                          // Next request ID for this app
     MprList *networks;                      // Open network connections
+    MprList *parking;                       // Networks to pool once their current IO event completes
     MprList *requests;                      // Current requests
 } ProxyApp;
+
+// Request states. A waiting request holds no worker thread: it is parked on Proxy.waiters until an app frees.
+#define PROXY_REQ_NEW          0
+#define PROXY_REQ_WAITING      1            //  On Proxy.waiters, no app
+#define PROXY_REQ_WAKING       2            //  Taken off Proxy.waiters, a wake event will retry the acquire
+#define PROXY_REQ_CONNECTING   3            //  Has an app, no network yet
+#define PROXY_REQ_ACTIVE       4            //  Connected to the backend
+#define PROXY_REQ_FAILED       5
+#define PROXY_REQ_CLOSED       6
 
 /*
     Per request instance
@@ -112,6 +134,17 @@ typedef struct ProxyRequest {
     HttpTrace *trace;                       // Default tracing configuration
     MprList *held;                          // Client bytes held until the backend accepts an upgrade
     int upgrade;                            // PROXY_UPGRADE_* state of a client upgrade request
+    int state;
+    int backoff;                            // Delay in msec before the next connect attempt to a starting app
+    bool deferred;                          // Open returned before the backend connection was ready
+    bool hold;                              // Body is held until complete before a backend is acquired
+    bool earlySuspended;                    // Read queue suspended while early packets are held
+    MprTicks connectDeadline;               // When to stop trying to connect to a starting app
+    MprEvent *timer;                        // Deadline for the wait for an app
+    MprEvent *event;                        // Pending wake or connect retry event
+    MprList *early;                         // Client body packets received before the backend was connected
+    MprOff earlyBytes;
+    HttpQueue *readq;                       // Incoming queue that received early packets
 } ProxyRequest;
 
 #define PROXY_UPGRADE_NONE     0
@@ -129,17 +162,25 @@ typedef struct ProxyRequest {
 static Proxy *allocProxy(HttpRoute *route);
 static void proxyTerminator(int state, int exitStrategy, int status);
 static ProxyApp *allocProxyApp(Proxy *proxy);
-static ProxyRequest *allocProxyRequest(ProxyApp *app, HttpNet *net, HttpStream *stream);
+static ProxyRequest *allocProxyRequest(Proxy *proxy, HttpStream *stream);
+static ProxyApp *acquireProxyApp(Proxy *proxy, HttpStream *stream, bool *failed);
+static int connectProxyRequest(ProxyRequest *req);
+static bool parkProxyRequest(ProxyRequest *req);
+static void proxyConnectRetry(ProxyRequest *req, MprEvent *event);
+static void proxyWaitTimeout(ProxyRequest *req, MprEvent *event);
+static void proxyWakeRequest(ProxyRequest *req, MprEvent *event);
+static void startProxyRequest(ProxyRequest *req);
+static void wakeProxyWaiter(Proxy *proxy);
 static void closeAppNetworks(ProxyApp *app);
 static Proxy *getProxy(HttpRoute *route);
-static ProxyApp *getProxyApp(Proxy *proxy, HttpStream *stream);
-static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher);
+static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher, bool *retry);
 static void killProxyApp(ProxyApp *app);
+static void killStuckProxyApp(ProxyApp *app, MprEvent *event);
+static void waitForProxyApps(Proxy *proxy);
 static void manageProxy(Proxy *proxy, int flags);
 static void manageProxyApp(ProxyApp *app, int flags);
 static void manageProxyRequest(ProxyRequest *proxyRequest, int flags);
 static void proxyAbortRequest(ProxyRequest *req);
-static void proxyDestroyNet(HttpNet *net);
 static void proxyCloseRequest(HttpQueue *q);
 static int proxyCloseConfigDirective(MaState *state, cchar *key, cchar *value);
 static int proxyConfigDirective(MaState *state, cchar *key, cchar *value);
@@ -159,9 +200,10 @@ static void proxyStreamIncoming(HttpQueue *q);
 static void proxyStreamOutgoing(HttpQueue *q);
 static ProxyApp *startProxyApp(Proxy *proxy, HttpStream *stream);
 static void proxyMaintenance(Proxy *proxy);
-static void releaseAppNetworks(ProxyApp *app);
+static void parkProxyNetwork(ProxyApp *app, HttpNet *net);
+static void proxyIdleIO(HttpNet *net, MprEvent *event);
 static void releaseProxyApp(Proxy *proxy, ProxyApp *app);
-static void forwardCookies(HttpStream *proxyStream, cchar *cookies, cchar *name);
+static bool isConnectionListed(cchar *connection, cchar *key);
 static void resolveUpgrade(ProxyRequest *req, bool switched);
 static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream);
 static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream);
@@ -236,6 +278,46 @@ static void proxyTerminator(int state, int exitStrategy, int status)
             killProxyApp(app);
         }
         unlock(proxy);
+        waitForProxyApps(proxy);
+    }
+}
+
+
+/*
+    Wait for apps sent SIGTERM to be reaped, sending SIGKILL to those that ignore it. Reap directly as SIGCHLD may
+    not run.
+ */
+static void waitForProxyApps(Proxy *proxy)
+{
+    ProxyApp *app;
+    MprTicks mark;
+    int      i, killed;
+
+    mark = mprGetTicks();
+    killed = 0;
+    for (;;) {
+        lock(proxy);
+        for (i = mprGetListLength(proxy->stopping) - 1; i >= 0; i--) {
+            if ((app = mprGetItem(proxy->stopping, i)) != 0) {
+                proxyDeath(app, app->signal);
+            }
+        }
+        if (mprGetListLength(proxy->stopping) == 0) {
+            unlock(proxy);
+            break;
+        }
+        if (!killed && mprGetElapsedTicks(mark) >= PROXY_STOP_GRACE) {
+            for (ITERATE_ITEMS(proxy->stopping, app, i)) {
+                killStuckProxyApp(app, NULL);
+            }
+            killed = 1;
+        }
+        unlock(proxy);
+        if (mprGetElapsedTicks(mark) >= PROXY_STOP_GRACE + PROXY_STOP_TIMEOUT) {
+            mprLog("proxy error", 0, "Cannot stop proxy apps");
+            break;
+        }
+        mprSleep(1);
     }
 }
 
@@ -245,63 +327,272 @@ static void proxyTerminator(int state, int exitStrategy, int status)
  */
 static int proxyOpenRequest(HttpQueue *q)
 {
-    HttpNet      *proxyNet;
     HttpStream   *stream;
+    HttpRx       *rx;
     Proxy        *proxy;
-    ProxyApp     *app;
     ProxyRequest *req;
 
     stream = q->stream;
+
+#if ME_HTTP_WEB_SOCKETS
+    if (scaselessmatch(stream->rx->upgrade, "websocket") && !httpWebSocketOriginPermitted(stream, stream->rx->route)) {
+        httpError(stream, HTTP_CLOSE | HTTP_CODE_FORBIDDEN, "WebSocket origin not permitted");
+        return MPR_ERR_CANT_OPEN;
+    }
+#endif
 
     /*
         Get a Proxy instance for this route. First time, this will allocate a new Proxy instance. Second and
         subsequent times, will reuse the existing instance.
      */
     proxy = getProxy(stream->rx->route);
-
-    /*
-        Get a ProxyApp instance. This will reuse an existing Proxy app if possible. Otherwise,
-        it will launch a new Proxy app if within limits. Otherwise it will wait until one becomes available.
-     */
-    if ((app = getProxyApp(proxy, stream)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate ProxyApp for route %s",
-                  stream->rx->route->pattern);
-        return MPR_ERR_CANT_OPEN;
-    }
-
-    /*
-        Get or allocate a network connection to the proxy
-        Use the streams dispatcher so that events on the proxy network are serialized with respect to the client
-           network.
-        This means we don't need locking to serialize access from the client network events to the proxy network and
-           vice versa.
-     */
-    if ((proxyNet = getProxyNetwork(app, stream->dispatcher)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate network for proxy %s",
-                  stream->rx->route->pattern);
-        releaseProxyApp(proxy, app);
-        return MPR_ERR_CANT_OPEN;
-    }
-    proxyNet->trace = proxy->trace;
-
-    /*
-        Allocate a per-request instance
-     */
-    if ((req = allocProxyRequest(app, proxyNet, stream)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate proxy request for proxy %s",
-                  stream->rx->route->pattern);
-        httpDestroyNet(proxyNet);
-        releaseProxyApp(proxy, app);
-        return MPR_ERR_CANT_OPEN;
-    }
+    req = allocProxyRequest(proxy, stream);
     q->queueData = q->pair->queueData = req;
 
-    transferClientHeaders(stream, req->proxyStream);
-    httpSetStreamNotifier(stream, proxyFrontNotifier);
-    httpEnableNetEvents(proxyNet);
+    /*
+        Receive a body fully before acquiring a backend when it is of undeclared length or within LimitRequestForm, so
+        a trickling client does not hold a backend slot. Larger bodies must declare a length and are streamed.
+        An upgrade request carries no body to hold.
+     */
+    rx = stream->rx;
+    if (!rx->eof && !rx->upgrade && (rx->length < 0 ||
+            (stream->limits->rxFormSize != HTTP_UNLIMITED && rx->length <= stream->limits->rxFormSize))) {
+        req->hold = 1;
+        return 0;
+    }
+    return connectProxyRequest(req);
+}
+
+/*
+    Client and backend networks share a dispatcher so their events can access request state without locking.
+ */
+static int connectProxyRequest(ProxyRequest *req)
+{
+    HttpNet    *net;
+    HttpStream *stream;
+    Proxy      *proxy;
+    ProxyApp   *app;
+    bool       failed, retry;
+    int        close;
+
+    proxy = req->proxy;
+    stream = req->stream;
+
+    lock(proxy);
+    if (req->state == PROXY_REQ_CLOSED || stream->error) {
+        if (req->state == PROXY_REQ_WAKING) {
+            wakeProxyWaiter(proxy);
+        }
+        if (req->state != PROXY_REQ_CLOSED) {
+            req->state = PROXY_REQ_FAILED;
+        }
+        unlock(proxy);
+        return MPR_ERR_CANT_OPEN;
+    }
+    if (!req->app) {
+        failed = 0;
+        if ((app = acquireProxyApp(proxy, stream, &failed)) == 0) {
+            if (!failed && parkProxyRequest(req)) {
+                unlock(proxy);
+                return 0;
+            }
+            req->state = PROXY_REQ_FAILED;
+            unlock(proxy);
+            if (failed) {
+                httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate ProxyApp for route %s",
+                          stream->rx->route->pattern);
+            } else {
+                httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Too many requests waiting for a proxy app");
+            }
+            return MPR_ERR_CANT_OPEN;
+        }
+        req->app = app;
+        req->state = PROXY_REQ_CONNECTING;
+        req->backoff = 1;
+        req->connectDeadline = mprGetTicks() + PROXY_CONNECT_TIMEOUT;
+        mprRemoveEvent(req->timer);
+        req->timer = 0;
+    }
+    app = req->app;
+    unlock(proxy);
+
+    net = getProxyNetwork(app, stream->dispatcher, &retry);
+
+    if (!net && retry && mprGetTicks() < req->connectDeadline) {
+        // A launched backend is still starting: retry from a timer rather than sleeping on this worker
+        lock(proxy);
+        req->deferred = 1;
+        req->event = mprCreateEvent(stream->dispatcher, "proxy-connect", req->backoff, proxyConnectRetry, req, 0);
+        req->backoff = min(req->backoff * 2, 2000);
+        unlock(proxy);
+        return 0;
+    }
+    // A deferred request has unread input that nothing else will consume, so close the connection
+    close = req->deferred ? HTTP_CLOSE : 0;
+    if (!net) {
+        httpError(stream, close | HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate network for proxy %s",
+                  stream->rx->route->pattern);
+    } else {
+        net->trace = proxy->trace;
+        req->proxyNet = net;
+        if ((req->proxyStream = proxyCreateStream(req)) == 0) {
+            httpError(stream, close | HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate proxy request for proxy %s",
+                      stream->rx->route->pattern);
+            httpDestroyNet(net);
+            req->proxyNet = 0;
+            net = 0;
+        }
+    }
+    if (!net) {
+        req->state = PROXY_REQ_FAILED;
+        req->app = 0;
+        releaseProxyApp(proxy, app);
+        return MPR_ERR_CANT_OPEN;
+    }
+    lock(proxy);
+    mprAddItem(app->requests, req);
+    req->state = PROXY_REQ_ACTIVE;
+    unlock(proxy);
+    startProxyRequest(req);
     return 0;
 }
 
+
+// The backend is connected: send the request headers and the body that arrived while the request waited.
+static void startProxyRequest(ProxyRequest *req)
+{
+    HttpPacket *packet;
+    HttpStream *stream;
+    MprList    *early;
+    int        next;
+
+    stream = req->stream;
+    transferClientHeaders(stream, req->proxyStream);
+    httpSetStreamNotifier(stream, proxyFrontNotifier);
+    httpEnableNetEvents(req->proxyNet);
+    if (req->upgrade == PROXY_UPGRADE_PENDING) {
+        // A deferred upgrade can reach the handler before the backend notifier is installed
+        req->proxyStream->upgraded = 1;
+        httpPutPacket(req->proxyStream->writeq, httpCreateDataPacket(0));
+        httpServiceNetQueues(req->proxyNet, 0);
+        httpEnableNetEvents(req->proxyNet);
+    }
+    if ((early = req->early) != 0) {
+        req->early = 0;
+        if (req->earlySuspended) {
+            req->earlySuspended = 0;
+            httpResumeQueue(req->readq, 0);
+        }
+        for (ITERATE_ITEMS(early, packet, next)) {
+            //  The end of the request headers is not the end of an upgraded tunnel
+            if (req->upgrade == PROXY_UPGRADE_PENDING && (packet->flags & HTTP_PACKET_END)) {
+                continue;
+            }
+            proxyClientIncoming(req->readq, packet);
+        }
+        //  The replayed body queued output for the backend
+        httpServiceNetQueues(req->proxyNet, 0);
+        httpEnableNetEvents(req->proxyNet);
+    }
+}
+
+
+// Caller holds lock(proxy). A woken request that loses its slot returns to the front with its original deadline.
+static bool parkProxyRequest(ProxyRequest *req)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    req->deferred = 1;
+    if (req->state == PROXY_REQ_WAKING) {
+        mprInsertItemAtPos(proxy->waiters, 0, req);
+    } else {
+        if (mprGetListLength(proxy->waiters) >= PROXY_MAX_WAITERS) {
+            return 0;
+        }
+        mprAddItem(proxy->waiters, req);
+        req->timer = mprCreateEvent(req->stream->dispatcher, "proxy-wait", proxy->waitTimeout, proxyWaitTimeout, req,
+                                    0);
+    }
+    req->state = PROXY_REQ_WAITING;
+    return 1;
+}
+
+
+// Caller holds lock(proxy). Wake the oldest waiter on its own dispatcher so a launch uses its request data.
+static void wakeProxyWaiter(Proxy *proxy)
+{
+    ProxyRequest *req;
+
+    if ((req = mprGetFirstItem(proxy->waiters)) != 0) {
+        mprRemoveItemAtPos(proxy->waiters, 0);
+        req->state = PROXY_REQ_WAKING;
+        req->event = mprCreateEvent(req->stream->dispatcher, "proxy-wake", 0, proxyWakeRequest, req, 0);
+    }
+}
+
+
+static void proxyWakeRequest(ProxyRequest *req, MprEvent *event)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    lock(proxy);
+    if (req->state != PROXY_REQ_WAKING) {
+        unlock(proxy);
+        return;
+    }
+    req->event = 0;
+    unlock(proxy);
+    connectProxyRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void proxyConnectRetry(ProxyRequest *req, MprEvent *event)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    lock(proxy);
+    if (req->state != PROXY_REQ_CONNECTING) {
+        unlock(proxy);
+        return;
+    }
+    req->event = 0;
+    unlock(proxy);
+    connectProxyRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void proxyWaitTimeout(ProxyRequest *req, MprEvent *event)
+{
+    HttpStream *stream;
+    Proxy      *proxy;
+
+    proxy = req->proxy;
+    stream = req->stream;
+    lock(proxy);
+    if (req->state != PROXY_REQ_WAITING && req->state != PROXY_REQ_WAKING) {
+        unlock(proxy);
+        return;
+    }
+    mprRemoveItem(proxy->waiters, req);
+    mprRemoveEvent(req->event);
+    if (req->state == PROXY_REQ_WAKING) {
+        wakeProxyWaiter(proxy);
+    }
+    req->event = 0;
+    req->timer = 0;
+    req->state = PROXY_REQ_FAILED;
+    unlock(proxy);
+    mprLog("proxy", 0, "Cannot acquire available proxy for %s, running %d", stream->rx->route->pattern,
+           mprGetListLength(proxy->apps));
+    httpError(stream, HTTP_CLOSE | HTTP_CODE_SERVICE_UNAVAILABLE, "Timed out waiting for a proxy app for route %s",
+              stream->rx->route->pattern);
+    httpServiceNetQueues(stream->net, 0);
+}
 
 /*
     Release a proxy app and request when the request completes. This closes the connection to the Proxy app.
@@ -311,14 +602,26 @@ static void proxyCloseRequest(HttpQueue *q)
     ProxyRequest *req;
 
     req = q->queueData;
-    mprRemoveItem(req->app->requests, req);
-    releaseProxyApp(req->proxy, req->app);
+    lock(req->proxy);
+    if (req->state == PROXY_REQ_WAITING) {
+        mprRemoveItem(req->proxy->waiters, req);
+    } else if (req->state == PROXY_REQ_WAKING) {
+        wakeProxyWaiter(req->proxy);
+    }
+    req->state = PROXY_REQ_CLOSED;
+    mprRemoveEvent(req->timer);
+    mprRemoveEvent(req->event);
+    req->timer = req->event = 0;
+    unlock(req->proxy);
+    if (req->app) {
+        mprRemoveItem(req->app->requests, req);
+        releaseProxyApp(req->proxy, req->app);
+    }
 }
 
-
 /*
-    Release the app even after a failed open; the pipeline closes only successful opens. Retire failed, exhausted or
-    exited apps; otherwise return them to the idle list.
+    Release the app even after a failed open. Retire failed, exhausted or exited apps; otherwise return them to the
+    idle list.
  */
 static void releaseProxyApp(Proxy *proxy, ProxyApp *app)
 {
@@ -344,14 +647,13 @@ static void releaseProxyApp(Proxy *proxy, ProxyApp *app)
         } else {
             app->lastActive = mprGetTicks();
             mprAddItem(proxy->idleApps, app);
-            releaseAppNetworks(app);
         }
         httpLog(proxy->trace, "proxy", "context",
                 "msg:%s, pid:%d, idle:%d, active:%d, id:%lld, maxRequests:%lld, destroy:%d, nextId:%lld",
                 msg, app->pid, mprGetListLength(proxy->idleApps), mprGetListLength(proxy->apps),
                 app->nextID, proxy->maxRequests, app->destroy, app->nextID);
-        mprSignalCond(proxy->cond);
     }
+    wakeProxyWaiter(proxy);
     unlock(proxy);
 }
 
@@ -364,19 +666,20 @@ static void proxyStartRequest(HttpQueue *q)
 
     req = q->queueData;
     stream = q->stream;
-    rx = q->stream->rx;
-    if (smatch(rx->upgrade, "websocket")) {
+    rx = stream->rx;
+    if (scaselessmatch(rx->upgrade, "websocket")) {
         stream->keepAliveCount = 0;
         stream->upgraded = 1;
-        req->proxyStream->upgraded = 1;
         rx->eof = 0;
         rx->remainingContent = HTTP_UNLIMITED;
         //  Client bytes after the request headers belong to the tunnel only once the backend answers 101
         req->upgrade = PROXY_UPGRADE_PENDING;
         req->held = mprCreateList(0, 0);
+        if (req->proxyStream) {
+            req->proxyStream->upgraded = 1;
+        }
     }
 }
-
 
 static Proxy *allocProxy(HttpRoute *route)
 {
@@ -387,8 +690,10 @@ static Proxy *allocProxy(HttpRoute *route)
     proxy->name = sclone(route->pattern);
     proxy->apps = mprCreateList(0, 0);
     proxy->idleApps = mprCreateList(0, 0);
+    proxy->stopping = mprCreateList(0, 0);
     proxy->mutex = mprCreateLock();
-    proxy->cond = mprCreateCond();
+    proxy->waiters = mprCreateList(0, 0);
+    proxy->waitTimeout = PROXY_WAIT_TIMEOUT;
     proxy->multiplex = PROXY_MAX_MULTIPLEX;
     proxy->maxRequests = PROXY_MAX_REQUESTS;
     proxy->minApps = PROXY_MIN_PROXIES;
@@ -411,7 +716,7 @@ static void manageProxy(Proxy *proxy, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
         mprMark(proxy->apps);
-        mprMark(proxy->cond);
+        mprMark(proxy->waiters);
         mprMark(proxy->endpoint);
         mprMark(proxy->idleApps);
         mprMark(proxy->ip);
@@ -420,6 +725,7 @@ static void manageProxy(Proxy *proxy, int flags)
         mprMark(proxy->name);
         mprMark(proxy->mutex);
         mprMark(proxy->ssl);
+        mprMark(proxy->stopping);
         mprMark(proxy->timer);
         mprMark(proxy->trace);
     }
@@ -549,6 +855,7 @@ static void proxyBackNotifier(HttpStream *proxyStream, int event, int arg)
 {
     ProxyRequest *req;
     HttpNet      *net;
+    bool         retiring;
 
     net = proxyStream->net;
     assert(net->endpoint == 0);
@@ -566,16 +873,25 @@ static void proxyBackNotifier(HttpStream *proxyStream, int event, int arg)
 
     case HTTP_EVENT_DONE:
         httpLogStream(proxyStream, "tx.proxy", "result", "msg:Request complete");
+        // A network being destroyed must never be pooled: nothing would take it out of parking again.
+        retiring = net->destroyed || mprLookupItem(net->streams, proxyStream) < 0;
         if (proxyStream->error) {
             proxyAbortRequest(req);
         }
         httpDestroyStream(proxyStream);
         req->proxyStream = 0;
 
-        if (net->error || proxyStream->upgraded || (net->protocol < 2 && proxyStream->keepAliveCount <= 0)) {
+        if (retiring) {
+            break;
+        }
+        if (net->error || net->eof || proxyStream->error || proxyStream->upgraded ||
+            (net->protocol < 2 && proxyStream->keepAliveCount <= 0)) {
             httpDestroyNet(net);
         } else {
-            mprPushItem(req->app->networks, net);
+            // Another request may take a pooled network at once, so pool it only when this IO event is done with it
+            lock(req->proxy);
+            mprAddItem(req->app->parking, net);
+            unlock(req->proxy);
         }
         break;
 
@@ -615,11 +931,23 @@ static void proxyNetCallback(HttpNet *net, int event)
         return;
     }
     switch (event) {
-    case HTTP_NET_ERROR:
-    case HTTP_NET_EOF:
+    case HTTP_NET_DESTROY:
+        //  A network being destroyed leaves the pool, whatever path destroys it
         lock(app->proxy);
         mprRemoveItem(app->networks, net);
-        httpDestroyNet(net);
+        mprRemoveItem(app->parking, net);
+        unlock(app->proxy);
+        break;
+
+    case HTTP_NET_ERROR:
+    case HTTP_NET_EOF:
+        // Deliver EOF to an active stream so it can complete a close-delimited response or report truncation
+        lock(app->proxy);
+        if (mprGetListLength(net->streams) == 0) {
+            mprRemoveItem(app->networks, net);
+            mprRemoveItem(app->parking, net);
+            httpDestroyNet(net);
+        }
         unlock(app->proxy);
         break;
 
@@ -632,22 +960,44 @@ static void proxyNetCallback(HttpNet *net, int event)
 
 /*
     When we get an IO event on a network, service the associated other network on the same proxy request.
+    Backend networks of completed requests are pooled here, once nothing on this dispatcher still uses them.
  */
 static void proxyIO(HttpNet *net, int event)
 {
-    HttpNet *n;
-    int     more, next;
+    MprDispatcher *dispatcher;
+    ProxyApp      *app;
+    HttpNet       *n;
+    int           more, next;
 
+    dispatcher = net->dispatcher;
     do {
         more = 0;
         for (ITERATE_ITEMS(HTTP->networks, n, next)) {
-            if (n->dispatcher && n->dispatcher == net->dispatcher && n->serviceq->scheduleNext != n->serviceq &&
+            if (n->dispatcher && n->dispatcher == dispatcher && n->serviceq->scheduleNext != n->serviceq &&
                 !n->destroyed) {
                 httpServiceNet(n);
                 more = 1;
             }
         }
     } while (more);
+
+    for (ITERATE_ITEMS(HTTP->networks, n, next)) {
+        if (n->dispatcher == dispatcher && n->callback == proxyNetCallback && (app = n->data) != 0) {
+            lock(app->proxy);
+            if (mprRemoveItem(app->parking, n) >= 0) {
+                if (app->destroy || app->destroyed) {
+                    httpDestroyNet(n);
+                } else {
+                    parkProxyNetwork(app, n);
+                }
+                //  A destroyed network leaves HTTP->networks
+                if (mprGetItem(HTTP->networks, next - 1) != n) {
+                    next--;
+                }
+            }
+            unlock(app->proxy);
+        }
+    }
 }
 
 
@@ -667,12 +1017,62 @@ static void proxyClientIncoming(HttpQueue *q, HttpPacket *packet)
     if ((req = q->queueData) == 0) {
         return;
     }
-    proxyStream = req->proxyStream;
+    if (req->state != PROXY_REQ_ACTIVE) {
+        // startProxyRequest forwards queued packets once the backend connects
+        if (req->state == PROXY_REQ_FAILED || req->state == PROXY_REQ_CLOSED) {
+            return;
+        }
+        if (!req->early) {
+            req->early = mprCreateList(0, 0);
+        }
+        req->readq = q;
+        req->earlyBytes += httpGetPacketLength(packet);
+        mprAddItem(req->early, packet);
+        if (req->hold) {
+            /*
+                A held body is kept in memory without flow control, so it is bounded. The backend is acquired once the
+                body has arrived; startProxyRequest then replays the held packets.
+             */
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->earlyBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                req->early = 0;
+                return;
+            }
+            if (packet->flags & HTTP_PACKET_END) {
+                req->hold = 0;
+                if (stream->error || connectProxyRequest(req) < 0) {
+                    // The held body has no backend to go to: release it and let the error response complete
+                    req->early = 0;
+                    httpFinalizeInput(stream);
+                }
+            }
+            return;
+        }
+        if (req->earlyBytes >= PROXY_Q_SIZE && !req->earlySuspended) {
+            req->earlySuspended = 1;
+            httpSuspendQueue(q);
+        }
+        return;
+    }
+    if ((proxyStream = req->proxyStream) == 0) {
+        //  The backend finished first: discard the rest of the body. An upgraded tunnel ends with its backend.
+        if (packet->flags & HTTP_PACKET_END) {
+            httpFinalizeInput(stream);
+        } else if (stream->upgraded) {
+            httpError(stream, HTTP_ABORT | HTTP_CODE_COMMS_ERROR, "Proxy tunnel closed by the backend");
+        }
+        return;
+    }
     packet->stream = proxyStream;
 
     if (packet->flags & HTTP_PACKET_END) {
         httpFinalizeInput(stream);
-        if (stream->net->protocol < 0 && stream->rx->remainingContent > 0) {
+        //  HTTP/2 bodies have no declared length to fall short of
+        if (stream->net->protocol < 2 && stream->rx->remainingContent > 0) {
             httpError(stream, HTTP_CODE_BAD_REQUEST, "Client supplied insufficient body data");
         } else {
             httpFinalizeOutput(proxyStream);
@@ -687,9 +1087,8 @@ static void proxyClientIncoming(HttpQueue *q, HttpPacket *packet)
     } else {
         httpPutPacket(proxyStream->writeq, packet);
         /*
-            Body packets are dispatched to this routine directly, so stream->readq->count never rises and the
-            generic room test upstream always finds space no matter how far behind the proxy is. Suspend the read
-            queue while the proxy is behind; proxyStreamOutgoing resumes it as the proxy drains.
+            Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while
+            the proxy is behind; proxyStreamOutgoing resumes it as the proxy drains.
          */
         if (proxyStream->writeq->count >= proxyStream->writeq->max) {
             httpSuspendQueue(q);
@@ -773,10 +1172,7 @@ static void proxyStreamIncoming(HttpQueue *q)
 }
 
 
-/*
-    Send the request body on to the proxy and pass back-pressure to the client.
-    The queue is the proxyStream writeq (QueueHead-tx)
- */
+// Send the request body on to the proxy and pass back-pressure to the client
 static void proxyStreamOutgoing(HttpQueue *q)
 {
     HttpPacket   *packet;
@@ -793,9 +1189,7 @@ static void proxyStreamOutgoing(HttpQueue *q)
         }
         httpPutPacketToNext(q, packet);
     }
-    /*
-        Manual flow control to the client stream. Resume reading the request body now the proxy has drained.
-     */
+    // Resume reading the request body now the proxy has drained
     if ((stream = req->stream) != 0 && httpIsQueueSuspended(stream->readq)) {
         httpResumeQueue(stream->readq, 0);
     }
@@ -811,7 +1205,7 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
     MprKey  *kp;
     HttpUri *target, *proxyApp, *uri;
     bool    local;
-    cchar   *hval, *location;
+    cchar   *connection, *location;
     int     complete;
 
     assert(stream);
@@ -819,18 +1213,30 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
 
     httpLogStream(proxyStream, "rx.proxy", "result", "msg:Received headers from proxy");
 
+    // Completing a stream advances it through PARSED even if the backend never sends a status line
+    if (proxyStream->error || proxyStream->rx->status < HTTP_CODE_CONTINUE) {
+        httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_GATEWAY, "Backend closed the connection before responding");
+        return;
+    }
+    // A switched backend connection must never return to the pool
+    if (proxyStream->rx->status == HTTP_CODE_SWITCHING && !proxyStream->upgraded) {
+        httpError(proxyStream, HTTP_CLOSE | HTTP_CODE_BAD_GATEWAY, "Backend switched protocols without an upgrade");
+        return;
+    }
     /*
-        Hop-by-hop fields describe the backend connection, not the response. Upgrade is kept for a 101.
-        Keep Connection: Close.
+        Hop-by-hop fields, and fields the backend names in Connection, describe the backend connection, not the
+        response. Upgrade is kept for a 101, and Connection: Close.
      */
+    connection = mprLookupKey(proxyStream->rx->headers, "Connection");
     for (ITERATE_KEYS(proxyStream->rx->headers, kp)) {
-        if (httpIsHopByHopHeader(kp->key) &&
-            !(scaselessmatch(kp->key, "Upgrade") && proxyStream->rx->status == HTTP_CODE_SWITCHING)) {
+        if ((httpIsHopByHopHeader(kp->key) &&
+             !(scaselessmatch(kp->key, "Upgrade") && proxyStream->rx->status == HTTP_CODE_SWITCHING)) ||
+            isConnectionListed(connection, kp->key)) {
             continue;
         }
         httpSetHeaderString(stream, kp->key, kp->data);
     }
-    if ((hval = mprLookupKey(proxyStream->rx->headers, "Connection")) != 0 && scaselesscontains(hval, "Close")) {
+    if (connection && scaselesscontains(connection, "Close")) {
         httpSetHeaderString(stream, "Connection", "Close");
     }
     httpRemoveHeader(stream, "Content-Length");
@@ -871,9 +1277,8 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
                 complete = HTTP_COMPLETE_URI;
             } else {
                 /*
-                    No CanonicalName. Do not build an absolute URL out of rx->parsedUri: its host is
-                    the client's own Host header, checked for character class and nothing else, so the
-                    client would be choosing the domain it is redirected to. Emit a relative reference instead.
+                    No CanonicalName. Emit a relative reference: the host in rx->parsedUri is the client's own Host
+                    header, so the client would choose the redirect domain.
                  */
                 uri = httpCloneUri(target, 0);
                 uri->scheme = 0;
@@ -907,6 +1312,25 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
 }
 
 
+/*
+    Test if the Connection value names the field as one for the backend hop only. Upgrade is handled by the caller.
+ */
+static bool isConnectionListed(cchar *connection, cchar *key)
+{
+    char *field, *tok;
+
+    if (!connection || scaselessmatch(key, "Upgrade")) {
+        return 0;
+    }
+    for (field = stok(sclone(connection), ", \t", &tok); field; field = stok(NULL, ", \t", &tok)) {
+        if (scaselessmatch(field, key)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 /* Forward held client bytes only after a 101 response. Otherwise discard them and close after the response. */
 static void resolveUpgrade(ProxyRequest *req, bool switched)
 {
@@ -936,6 +1360,13 @@ static void resolveUpgrade(ProxyRequest *req, bool switched)
 }
 
 
+// Fields a backend may trust as set by its proxy. Appweb sets its own copy, so any client copy is dropped.
+static cchar *clientForwardingHeaders[] = {
+    "Forwarded", "Front-End-Https", "X-Canonical", "X-Forwarded-Host", "X-Forwarded-Port", "X-Forwarded-Prefix",
+    "X-Forwarded-Scheme", "X-Forwarded-Server", "X-Forwarded-Ssl", "X-Hostname", "X-Original-URL", "X-Rewrite-URL",
+    "X-Url-Scheme", NULL
+};
+
 /*
     Transfer request headers from the client to the proxy
  */
@@ -944,7 +1375,7 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     MprKey    *kp;
     HttpHost  *host;
     HttpRoute *route;
-    cchar     *hval;
+    cchar     **cp, *hval;
     bool      authenticated;
 
     assert(stream);
@@ -954,13 +1385,13 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     route = stream->rx->route;
 
     /*
-        A credential Appweb has consumed to authenticate this route is not passed on. Hop-by-hop fields describe
-        the client connection. Upgrade and Connection: Upgrade are kept for WebSockets.
+        A credential Appweb has consumed is not passed on. Hop-by-hop fields describe the client connection. Upgrade
+        is kept for WebSockets. Underscore names are dropped as they alias hyphenated fields in a backend.
      */
     authenticated = route->auth && route->auth->type;
     for (ITERATE_KEYS(stream->rx->headers, kp)) {
-        if ((httpIsHopByHopHeader(kp->key) && !scaselessmatch(kp->key, "Upgrade")) ||
-            (authenticated && (scaselessmatch(kp->key, "Authorization") || scaselessmatch(kp->key, "Cookie")))) {
+        if ((httpIsHopByHopHeader(kp->key) && !scaselessmatch(kp->key, "Upgrade")) || schr(kp->key, '_') ||
+            scaselessmatch(kp->key, "Cookie") || (authenticated && scaselessmatch(kp->key, "Authorization"))) {
             continue;
         }
         httpSetHeaderString(proxyStream, kp->key, kp->data);
@@ -968,20 +1399,16 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     if ((hval = mprLookupKey(stream->rx->headers, "Connection")) != 0 && scaselesscontains(hval, "Upgrade")) {
         httpSetHeaderString(proxyStream, "Connection", "Upgrade");
     }
-    if (authenticated) {
-        forwardCookies(proxyStream, mprLookupKey(stream->rx->headers, "Cookie"),
-                       route->cookie ? route->cookie : HTTP_SESSION_COOKIE);
+    // The backend receives the cookies a CGI program would: this server's own session cookie is kept back
+    if ((hval = maGetGatewayCookies(stream, mprLookupKey(stream->rx->headers, "Cookie"))) != 0) {
+        httpSetHeaderString(proxyStream, "Cookie", hval);
     }
     httpRemoveHeader(proxyStream, "Content-Length");
 
-    /*
-        Replace client-supplied forwarding headers. Append the peer to X-Forwarded-For; only the last hop is
-        trustworthy.
-     */
-    httpRemoveHeader(proxyStream, "Forwarded");
-    httpRemoveHeader(proxyStream, "X-Canonical");
-    httpRemoveHeader(proxyStream, "X-Forwarded-Host");
-    httpRemoveHeader(proxyStream, "X-Hostname");
+    // Replace client-supplied forwarding headers. Append the peer to X-Forwarded-For: only the last hop is trusted.
+    for (cp = clientForwardingHeaders; *cp; cp++) {
+        httpRemoveHeader(proxyStream, *cp);
+    }
     if ((hval = httpGetTxHeader(proxyStream, "X-Forwarded-For")) != 0) {
         httpSetHeader(proxyStream, "X-Forwarded-For", "%s, %s", hval, stream->net->ip);
     } else {
@@ -1000,32 +1427,6 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     }
 }
 
-static void forwardCookies(HttpStream *proxyStream, cchar *cookies, cchar *name)
-{
-    MprBuf *buf;
-    char   *cookie, *tok;
-    ssize  len;
-
-    if (!cookies) {
-        return;
-    }
-    buf = mprCreateBuf(0, 0);
-    len = slen(name);
-    for (cookie = stok(sclone(cookies), ";", &tok); cookie; cookie = stok(NULL, ";", &tok)) {
-        cookie = strim(cookie, " \t", MPR_TRIM_BOTH);
-        if (*cookie == '\0' || (sncmp(cookie, name, len) == 0 && cookie[len] == '=')) {
-            continue;
-        }
-        if (mprGetBufLength(buf) > 0) {
-            mprPutStringToBuf(buf, "; ");
-        }
-        mprPutStringToBuf(buf, cookie);
-    }
-    if (mprGetBufLength(buf) > 0) {
-        httpSetHeaderString(proxyStream, "Cookie", mprBufToString(buf));
-    }
-}
-
 /************************************************ ProxyApp
  ***************************************************************/
 /*
@@ -1041,6 +1442,7 @@ static ProxyApp *allocProxyApp(Proxy *proxy)
     app->trace = proxy->trace;
     app->requests = mprCreateList(0, 0);
     app->networks = mprCreateList(0, 0);
+    app->parking = mprCreateList(0, 0);
     app->nextID = 1;
     app->seqno = nextSeqno++;
     return app;
@@ -1059,17 +1461,52 @@ static void closeAppNetworks(ProxyApp *app)
 }
 
 
-static void releaseAppNetworks(ProxyApp *app)
+/*
+    Pool an idle backend network. Called with lock(proxy). An idle handler retires the network if the backend closes
+    it. A request re-checks a pooled network before use as the handler may not have run.
+ */
+static void parkProxyNetwork(ProxyApp *app, HttpNet *net)
 {
-    HttpNet *net;
-    int     next;
-
-    for (ITERATE_ITEMS(app->networks, net, next)) {
-        //  Reassign to use the MPR dispatcher and not any associated stream dispatcher
-        net->dispatcher = 0;
-        //  Listen for disconnection events
-        httpEnableNetEvents(net);
+    if (net->sock) {
+        mprRemoveSocketHandler(net->sock);
     }
+    // Pending output could reach the next owner of a pooled connection
+    if (net->destroyed || !net->sock || (net->sock->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED)) ||
+            net->socketq->count > 0 || net->ioCount > 0 || mprSocketHasBufferedWrite(net->sock)) {
+        httpDestroyNet(net);
+        return;
+    }
+    mprAddSocketHandler(net->sock, MPR_READABLE, NULL, proxyIdleIO, net, 0);
+    mprPushItem(app->networks, net);
+}
+
+
+// An idle network has nothing to read: readable means the backend closed it
+static void proxyIdleIO(HttpNet *net, MprEvent *event)
+{
+    ProxyApp *app;
+
+    app = net->data;
+    lock(app->proxy);
+    if (mprRemoveItem(app->networks, net) >= 0) {
+        httpDestroyNet(net);
+    }
+    unlock(app->proxy);
+}
+
+
+//  Test that a pooled network is still open and has no unsolicited bytes from the backend
+static bool isIdleNetAlive(HttpNet *net)
+{
+    char  byte;
+    ssize rc;
+
+    if (net->destroyed || !net->sock ||
+        net->sock->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED | MPR_SOCKET_BUFFERED_READ)) {
+        return 0;
+    }
+    rc = recv(net->sock->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
 
@@ -1077,6 +1514,7 @@ static void manageProxyApp(ProxyApp *app, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
         mprMark(app->networks);
+        mprMark(app->parking);
         mprMark(app->proxy);
         mprMark(app->requests);
         mprMark(app->signal);
@@ -1085,100 +1523,77 @@ static void manageProxyApp(ProxyApp *app, int flags)
 }
 
 
-static ProxyApp *getProxyApp(Proxy *proxy, HttpStream *stream)
+static ProxyApp *acquireProxyApp(Proxy *proxy, HttpStream *stream, bool *failed)
 {
     ProxyApp *app, *bestApp;
-    MprTicks timeout;
-    int      bestCount, count, next;
+    int      bestCount, next;
 
-    timeout = mprGetTicks() +  PROXY_WAIT_TIMEOUT;
-    app = NULL;
-
-    lock(proxy);
     /*
-        Locate a ProxyApp to serve the request. Use an idle proxy app first. If none available, start a new proxy app
-        if under the limits. Otherwise, wait for one to become available.
+        Locate a ProxyApp to serve the request. Use an idle app first, else start a new app if under the limits, else
+        use the lightest loaded app with spare multiplex capacity. Returns null if none is available or starting
+        failed, in which case failed is set.
      */
-    while (!app && mprGetTicks() < timeout) {
-        for (ITERATE_ITEMS(proxy->idleApps, app, next)) {
-            if (app->destroy || app->destroyed) {
-                continue;
-            }
-            mprRemoveItemAtPos(proxy->idleApps, next - 1);
-            mprAddItem(proxy->apps, app);
-            break;
+    for (ITERATE_ITEMS(proxy->idleApps, app, next)) {
+        if (app->destroy || app->destroyed) {
+            continue;
         }
-        if (!app) {
-            if (mprGetListLength(proxy->apps) < proxy->maxApps) {
-                if ((app = startProxyApp(proxy, stream)) != 0) {
-                    mprAddItem(proxy->apps, app);
-                }
-                break;
-
+        mprRemoveItemAtPos(proxy->idleApps, next - 1);
+        mprAddItem(proxy->apps, app);
+        break;
+    }
+    if (!app) {
+        if (mprGetListLength(proxy->apps) < proxy->maxApps) {
+            if ((app = startProxyApp(proxy, stream)) != 0) {
+                mprAddItem(proxy->apps, app);
             } else {
-                /*
-                    Pick lightest load
-                 */
-                bestApp = 0;
-                bestCount = MAXINT;
-                for (ITERATE_ITEMS(proxy->apps, app, next)) {
-                    if (app->destroy || app->destroyed) {
-                        continue;
-                    }
-                    count = mprGetListLength(app->requests);
-                    if (count < proxy->multiplex) {
-                        if (count < bestCount) {
-                            bestApp = app;
-                            bestCount = count;
-                        }
-                    }
-                }
-                if (bestApp) {
-                    app = bestApp;
-                    break;
-                }
-                unlock(proxy);
-                mprYield(MPR_YIELD_STICKY);
-
-                mprWaitForCond(proxy->cond, TPS);
-
-                mprResetYield();
-                lock(proxy);
-                mprLog("proxy", 0, "Waiting for Proxy app to become available, running %d", mprGetListLength(
-                           proxy->apps));
+                *failed = 1;
             }
+        } else {
+            // Reserve the app during selection as connection and registration happen after unlocking
+            bestApp = 0;
+            bestCount = MAXINT;
+            for (ITERATE_ITEMS(proxy->apps, app, next)) {
+                if (!app->destroy && !app->destroyed && app->inUse < proxy->multiplex && app->inUse < bestCount) {
+                    bestApp = app;
+                    bestCount = app->inUse;
+                }
+            }
+            app = bestApp;
         }
     }
     if (app) {
         app->lastActive = mprGetTicks();
         app->inUse++;
-    } else {
-        mprLog("proxy", 0, "Cannot acquire available proxy, running %d", mprGetListLength(proxy->apps));
     }
-    unlock(proxy);
     return app;
 }
 
-
-static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher)
+static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher, bool *retry)
 {
-    HttpNet  *net;
-    Proxy    *proxy;
-    MprTicks timeout;
-    int      connected, backoff, level, protocol;
+    HttpNet *net;
+    Proxy   *proxy;
+    int     level, protocol;
 
     proxy = app->proxy;
+    *retry = 0;
 
+    lock(proxy);
     while ((net = mprPopItem(app->networks)) != 0) {
-        if (net->destroyed) {
+        if (net->sock) {
+            mprRemoveSocketHandler(net->sock);
+        }
+        if (!isIdleNetAlive(net)) {
+            httpDestroyNet(net);
             continue;
         }
-        //  Switch to the client dispatcher to serialize requests (no locking yea!)
+        // Switch to the client dispatcher to serialize the request's events on both networks
         assert(!(dispatcher->flags & MPR_DISPATCHER_DESTROYED));
         net->dispatcher = dispatcher;
         net->sharedDispatcher = 1;
+        unlock(proxy);
         return net;
     }
+    unlock(proxy);
 
     protocol = proxy->protocol;
     if (protocol >= 2 && !proxy->ssl) {
@@ -1199,42 +1614,22 @@ static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher)
 
     httpSetNetCallback(net, proxyNetCallback);
 
-    timeout = mprGetTicks() + PROXY_CONNECT_TIMEOUT;
-    connected = 0;
-    backoff = 1;
-
     mprAddRoot(net);
-
-    while (1) {
-        if (httpConnectNet(net, proxy->ip, proxy->port, proxy->ssl) == 0) {
-            connected = 1;
-            mprLog("proxy", 2, "Proxy connected to %s:%d", proxy->ip, proxy->port);
-            break;
-        }
-        net->eof = net->error = 0;
-        if (mprGetTicks() >= timeout) {
-            break;
-        }
-        //  WARNING: yields
-        mprSleep(backoff);
-        backoff = backoff * 2;
-        if (backoff > 50) {
-            mprLog("proxy", 2, "Proxy retry connect to %s:%d", proxy->ip, proxy->port);
-            if (backoff > 2000) {
-                backoff = 2000;
-            }
-        }
+    if (httpConnectNet(net, proxy->ip, proxy->port, proxy->ssl) == 0) {
+        mprLog("proxy", 2, "Proxy connected to %s:%d", proxy->ip, proxy->port);
+        mprRemoveRoot(net);
+        return net;
     }
     mprRemoveRoot(net);
+    httpDestroyNet(net);
 
-    if (!connected) {
+    //  Wait only for a launched backend that is starting
+    *retry = proxy->launch && !app->destroyed;
+    if (!*retry) {
         mprLog("proxy error", 0, "Cannot connect to proxy %s at %s:%d", proxy->name, proxy->ip, proxy->port);
-        httpDestroyNet(net);
-        net = 0;
     }
-    return net;
+    return 0;
 }
-
 
 /*
     Start a new Proxy app process. Called with lock(proxy)
@@ -1302,6 +1697,7 @@ static void proxyDeath(ProxyApp *app, MprSignal *sp)
         if (mprLookupItem(app->proxy->idleApps, app) >= 0) {
             mprRemoveItem(app->proxy->idleApps, app);
         }
+        mprRemoveItem(app->proxy->stopping, app);
         app->destroyed = 1;
         app->pid = 0;
 
@@ -1311,19 +1707,12 @@ static void proxyDeath(ProxyApp *app, MprSignal *sp)
         for (ITERATE_ITEMS(app->requests, req, next)) {
             mprCreateLocalEvent(req->stream->dispatcher, "proxy-reap", 0, proxyAbortRequest, req, 0);
         }
-        for (ITERATE_ITEMS(app->networks, net, next)) {
-            mprCreateLocalEvent(net->dispatcher, "net-reap", 0, proxyDestroyNet, net, 0);
+        // Pooled networks belong to no request, so retire them here under the lock
+        while ((net = mprGetFirstItem(app->networks)) != 0) {
+            proxyIdleIO(net, NULL);
         }
     }
     unlock(proxy);
-}
-
-
-static void proxyDestroyNet(HttpNet *net)
-{
-    if (net && !net->destroyed) {
-        httpDestroyNet(net);
-    }
 }
 
 
@@ -1335,7 +1724,7 @@ static void proxyAbortRequest(ProxyRequest *req)
     HttpStream *stream;
 
     if (mprLookupItem(req->app->requests, req) < 0) {
-        //  Closed before a reap event ran, so the stream may now serve another request
+        // Closed before a reap event ran, so the stream may now serve another request
         return;
     }
     stream = req->stream;
@@ -1350,16 +1739,31 @@ static void proxyAbortRequest(ProxyRequest *req)
 
 
 /*
-    Kill the Proxy app due to error or maxRequests limit being exceeded
+    Kill the Proxy app due to error or maxRequests limit being exceeded. An app that ignores SIGTERM is sent SIGKILL
+    after the grace period.
  */
 static void killProxyApp(ProxyApp *app)
 {
     lock(app->proxy);
-    if (app->pid) {
+    if (app->pid && !app->terminated) {
         httpLog(app->trace, "proxy", "context", "msg:Kill Proxy process, pid:%d", app->pid);
-        if (app->pid) {
-            kill(app->pid, SIGTERM);
-        }
+        kill(app->pid, SIGTERM);
+        app->destroyed = 1;
+        app->terminated = 1;
+        mprAddItem(app->proxy->stopping, app);
+        mprCreateEvent(NULL, "proxy-kill", PROXY_STOP_GRACE, killStuckProxyApp, app, MPR_EVENT_QUICK);
+    }
+    unlock(app->proxy);
+}
+
+
+// The app has not been reaped since it was sent SIGTERM
+static void killStuckProxyApp(ProxyApp *app, MprEvent *event)
+{
+    lock(app->proxy);
+    if (app->pid > 0) {
+        httpLog(app->trace, "proxy", "error", "msg:Proxy process ignored SIGTERM, pid:%d", app->pid);
+        kill(app->pid, SIGKILL);
     }
     unlock(app->proxy);
 }
@@ -1367,23 +1771,16 @@ static void killProxyApp(ProxyApp *app)
 /************************************************ ProxyRequest
  ***********************************************************/
 
-static ProxyRequest *allocProxyRequest(ProxyApp *app, HttpNet *proxyNet, HttpStream *stream)
+static ProxyRequest *allocProxyRequest(Proxy *proxy, HttpStream *stream)
 {
     ProxyRequest *req;
 
     req = mprAllocObj(ProxyRequest, manageProxyRequest);
     req->stream = stream;
-    req->trace = app->trace;
-    req->proxy = app->proxy;
-    req->app = app;
-    req->proxyNet = proxyNet;
-    if ((req->proxyStream = proxyCreateStream(req)) == 0) {
-        return 0;
-    }
-    mprAddItem(app->requests, req);
+    req->trace = proxy->trace;
+    req->proxy = proxy;
     return req;
 }
-
 
 static HttpStream *proxyCreateStream(ProxyRequest *req)
 {
@@ -1403,10 +1800,7 @@ static HttpStream *proxyCreateStream(ProxyRequest *req)
     httpSetNetCallback(stream->net, proxyIO);
     httpCreatePipeline(proxyStream);
     proxyStream->readq->service = proxyStreamIncoming;
-    /*
-        Give the proxy write queue a service routine so request body data is counted there rather than passed
-        straight through. Without a count there is nothing to measure the proxy's backlog against.
-     */
+    // Give the proxy write queue a service routine so request body data is counted there, to measure the backlog.
     proxyStream->writeq->service = proxyStreamOutgoing;
 
     proxyStream->trace = proxy->trace;
@@ -1438,6 +1832,10 @@ static void manageProxyRequest(ProxyRequest *req, int flags)
         mprMark(req->proxyStream);
         mprMark(req->stream);
         mprMark(req->trace);
+        mprMark(req->timer);
+        mprMark(req->event);
+        mprMark(req->early);
+        mprMark(req->readq);
     }
 }
 
@@ -1448,14 +1846,22 @@ static void manageProxyRequest(ProxyRequest *req, int flags)
  */
 static int proxyConfigDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (state->enabled && state->route == state->host->defaultRoute) {
+        mprLog("error appweb config", 0, "<ProxyConfig> is valid only inside a <Route>. At line %d in %s",
+               state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     state = maPushState(state);
+    state->block = sclone(key + 1);
     /*
-        Every SSLxxx directive in this block configures the outbound connection to the backend, not
-        this server's listener. checkSsl() cannot tell the difference on its own, so mark the scope.
+        Every SSLxxx directive in this block configures the outbound connection to the backend, not this server's
+        listener, so mark the scope.
      */
     state->flags |= MA_PARSE_PROXY_CLIENT;
     if (state->enabled) {
         state->route = httpCreateInheritedRoute(state->route);
+        /* The inherited SSL object is the listener's. The block builds its own client object. */
+        state->route->ssl = NULL;
     }
     return 0;
 }
@@ -1467,14 +1873,15 @@ static int proxyCloseConfigDirective(MaState *state, cchar *key, cchar *value)
 {
     Proxy *proxy;
 
-    /*
-        The Proxy belongs to the route enclosing this block, not to the inherited route the block created.
-     */
+    if (maCheckBlockClose(state, key) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    // The Proxy belongs to the route enclosing this block, not to the inherited route the block created
     proxy = getProxy(state->prev->route);
     if (state->route != state->prev->route) {
         /*
-            Extract SSL and limit configuration. The block's SSL object wins over anything ProxyConnect
-            defaulted,  so re-apply the ALPN it asked for rather than losing it here.
+            Extract SSL and limit configuration. The block's SSL object wins over ProxyConnect defaults, so re-apply
+            the ALPN it asked for.
          */
         if (state->route->ssl) {
             proxy->ssl = state->route->ssl;
@@ -1518,11 +1925,16 @@ static int proxyConnectDirective(MaState *state, cchar *key, cchar *value)
                 proxy->ssl = 0;
 
             } else if (smatch(option, "http2")) {
+#if ME_HTTP_HTTP2
                 proxy->protocol = 2;
                 if (!proxy->ssl) {
                     proxy->ssl = mprCreateSsl(0);
                 }
                 mprSetSslAlpn(proxy->ssl, "h2");
+#else
+                mprLog("proxy error", 0, "ProxyConnect http2: HTTP/2 is not enabled in this build");
+                return MPR_ERR_BAD_STATE;
+#endif
 
             } else if (smatch(option, "launch")) {
                 proxy->launch = sclone(httpExpandRouteVars(state->route, ovalue));
@@ -1555,13 +1967,18 @@ static int proxyConnectDirective(MaState *state, cchar *key, cchar *value)
                 if (proxy->proxyTimeout < (30 * TPS)) {
                     proxy->proxyTimeout = 30 * TPS;
                 }
+
+            } else if (smatch(option, "wait")) {
+                proxy->waitTimeout = httpGetTicks(ovalue);
+                if (proxy->waitTimeout < TPS) {
+                    proxy->waitTimeout = TPS;
+                }
             } else {
                 mprLog("proxy error", 0, "Unknown Proxy option %s", option);
                 return MPR_ERR_BAD_SYNTAX;
             }
         }
     }
-    state->route->ssl = proxy->ssl;
 
     /*
         Pre-test the endpoint

@@ -35,6 +35,7 @@ static bool    chrooted;
 static int addCondition(MaState *state, cchar *name, cchar *condition, int flags);
 static int addUpdate(MaState *state, cchar *name, cchar *details, int flags);
 static int conditionalDefinition(MaState *state, cchar *key);
+static void closeBlock(MaState *state);
 static int configError(MaState *state, cchar *key);
 static MaState *createState(void);
 static char *getDirective(char *line, char **valuep);
@@ -44,7 +45,7 @@ static int parseInit(void);
 static int setTarget(MaState *state, cchar *name, cchar *details);
 
 #if ME_COM_SSL
-static void checkSsl(MaState *state);
+static int checkSsl(MaState *state, bool modify);
 #endif
 
 /******************************************************************************/
@@ -86,6 +87,8 @@ PUBLIC int maLoadModules(void)
  */
 PUBLIC int configureHandlers(HttpRoute *route)
 {
+    // Never serve script source; handlers added below for these extensions replace this mapping
+    httpAddRouteHandler(route, "errorHandler", ME_HTTP_SCRIPT_EXTENSIONS);
 #if ME_COM_CGI
     if (httpLookupStage("cgiHandler")) {
         char *path;
@@ -187,6 +190,10 @@ PUBLIC int maParseConfig(cchar *path)
         return rc;
     }
     httpFinalizeRoute(route);
+    // Finalization propagates configuration errors to ancestor routes
+    if (route->error) {
+        return MPR_ERR_BAD_STATE;
+    }
 
     if (!json && (rc = httpCheckAuthorization(route)) < 0) {
         return rc;
@@ -231,7 +238,7 @@ static int parseFileInner(MaState *state, cchar *path)
     assert(state);
     assert(path && *path);
 
-    // A closing directive may not pop below the state this file was opened with
+    // A closing directive may not pop below this file's initial state
     floor = state;
 
     if (openConfig(state, path) < 0) {
@@ -276,7 +283,7 @@ static int parseFileInner(MaState *state, cchar *path)
     }
     /* EOF */
     if (state->prev && state->file == state->prev->file) {
-        //  An unclosed block is never finalized, so the route and the authentication it configures would be dropped
+        // An unclosed block is never finalized, so its route and authentication would be dropped
         mprLog("error appweb config", 0, "Unclosed directives in %s", state->filename);
         while (state->prev && state->file == state->prev->file) {
             state = state->prev;
@@ -292,14 +299,10 @@ static int parseFileInner(MaState *state, cchar *path)
 /*
     Action mimeType program
 
-    The program is tokenized with %T so ${HOME} and friends expand. %S leaves the text verbatim, so
-    "${HOME}/utils/php.cgi" would resolve to a literal directory named "${HOME}". %P is not used: it
-    would also make the program absolute against Home, and a bare program name is legitimately
-    resolved from PATH by mprSearchPath.
+    The program is tokenized with %T so ${HOME} expands. %P is not used: a bare program name must resolve from PATH.
 
-    NOTE: the mime table is shared by reference with the parent route (route->mimeTypes), so an
-    Action inside a <Route> block writes into the same table every other route reads. Action is
-    effectively server-wide wherever it appears, and the last one parsed for a given MIME type wins.
+    NOTE: the mime table is shared with the parent route, so Action is server-wide wherever it appears and the last
+    one parsed for a MIME type wins.
  */
 static int actionDirective(MaState *state, cchar *key, cchar *value)
 {
@@ -366,6 +369,8 @@ static int addLanguageSuffixDirective(MaState *state, cchar *key, cchar *value)
         flags |= HTTP_LANG_AFTER;
     } else if (scaselessmatch(position, "before")) {
         flags |= HTTP_LANG_BEFORE;
+    } else if (position) {
+        return configError(state, key);
     }
     httpAddRouteLanguageSuffix(state->route, lang, ext, flags);
     return 0;
@@ -471,13 +476,54 @@ static int aliasDirective(MaState *state, cchar *key, cchar *value)
             a leading slash.
          */
         alias = httpCreateAliasRoute(state->route, prefix, path, 0);
+    } else {
+        alias = httpCreateAliasRoute(state->route, sjoin("^", prefix, NULL), 0, 0);
+    }
+    if (!alias) {
+        mprLog("error appweb config", 0, "Cannot create Alias route for %s", prefix);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (info.isDir) {
         httpSetRouteAliasPattern(alias, prefix);
         httpSetRouteTarget(alias, "run", "$1");
     } else {
-        alias = httpCreateAliasRoute(state->route, sjoin("^", prefix, NULL), 0, 0);
         httpSetRouteTarget(alias, "run", path);
     }
     httpFinalizeRoute(alias);
+    return 0;
+}
+
+
+/*
+    Parse "from ADDRESS" for Allow and Deny. Return a numeric IP address or "all". Names, networks and prefixes are refused.
+ */
+static cchar *getClientAddress(MaState *state, cchar *key, cchar *value)
+{
+    struct in_addr  addr4;
+    struct in6_addr addr6;
+    char            *from, *spec, buf[INET6_ADDRSTRLEN];
+
+    if (!maTokenize(state, value, "%S %S", &from, &spec) || !scaselessmatch(from, "from")) {
+        return 0;
+    }
+    if (scaselessmatch(spec, "all")) {
+        return "all";
+    }
+    if (inet_pton(AF_INET, spec, &addr4) == 1 && inet_ntop(AF_INET, &addr4, buf, sizeof(buf))) {
+        return sclone(buf);
+    }
+    if (inet_pton(AF_INET6, spec, &addr6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&addr6)) {
+            memcpy(&addr4, &addr6.s6_addr[12], sizeof(addr4));
+            if (inet_ntop(AF_INET, &addr4, buf, sizeof(buf))) {
+                return sclone(buf);
+            }
+        } else if (inet_ntop(AF_INET6, &addr6, buf, sizeof(buf))) {
+            return sclone(buf);
+        }
+    }
+    mprLog("error appweb config", 0, "%s \"%s\" is not a numeric IP address or \"all\". Host names and networks "
+           "are not supported. At line %d in %s", key, spec, state->lineNumber, state->filename);
     return 0;
 }
 
@@ -487,12 +533,15 @@ static int aliasDirective(MaState *state, cchar *key, cchar *value)
  */
 static int allowDirective(MaState *state, cchar *key, cchar *value)
 {
-    char *from, *spec;
+    cchar *client;
 
-    if (!maTokenize(state, value, "%S %S", &from, &spec)) {
+    if ((client = getClientAddress(state, key, value)) == 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetAuthAllow(state->auth, spec);
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    httpSetAuthAllow(state->auth, client);
     return addCondition(state, "allowDeny", 0, 0);
 }
 
@@ -531,9 +580,20 @@ static int authTypeDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?S ?*", &type, &realm, &details)) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpSetAuthType(state->auth, type, details) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
+#if !ME_COM_ESP
+    if (smatch(type, "app") && (state->auth->flags & HTTP_AUTH_REQUIRED)) {
+        mprLog("error appweb config", 0, "AuthType app does not enforce the Require already configured for this "
+               "route: that type leaves access control to the application and this server has no application "
+               "handler. At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
+    }
+#endif
 #if !ME_COM_SSL
     if (smatch(type, "basic") || smatch(type, "form")) {
         mprLog("warn appweb config", 0,
@@ -730,14 +790,87 @@ static int cgiPrefixDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S", &prefix)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetRouteEnvPrefix(state->route, prefix);
+    if (httpSetRouteEnvPrefix(state->route, prefix) < 0) {
+        mprLog("error appweb config", 0, "CgiPrefix \"%s\" is empty, begins with HTTP_ or HTTP-, or names a reserved variable",
+            prefix);
+        return MPR_ERR_BAD_ARGS;
+    }
     return 0;
 }
 
 
-PUBLIC int maChangeRoot(cchar *dir)
-{
 #if ME_UNIX_LIKE
+// Resolve log paths before chroot, while relative paths still use the original working directory.
+static int relocateLogPath(cchar **pathp, cchar *jail)
+{
+    cchar *path;
+    char  *abs;
+
+    path = *pathp;
+    if (!path || *path == '\0' || smatch(path, "stdout") || smatch(path, "stderr") || smatch(path, "-")) {
+        return 0;
+    }
+    abs = mprGetAbsPath(path);
+    if (!mprIsPathContained(abs, jail)) {
+        mprLog("error appweb", 0, "Log %s is outside the chroot %s and could not be rotated. "
+               "Define the log inside the jail or use Chroot before the log", abs, jail);
+        return MPR_ERR_BAD_STATE;
+    }
+    *pathp = mprJoinPath("/", mprGetRelPath(abs, jail));
+    return 0;
+}
+
+
+static void addTrace(MprList *traces, HttpTrace *trace)
+{
+    if (trace && mprLookupItem(traces, trace) < 0) {
+        mprAddItem(traces, trace);
+    }
+}
+
+
+// Also visit routes under construction: they can share a trace object before belonging to a host.
+static int relocateLogs(MaState *state, cchar *jail)
+{
+    HttpHost  *host;
+    HttpRoute *route;
+    HttpTrace *trace;
+    MprList   *traces;
+    MaState   *sp;
+    int       nextHost, nextRoute, next;
+
+    if (relocateLogPath(&MPR->logPath, jail) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    traces = mprCreateList(0, 0);
+    addTrace(traces, HTTP->trace);
+    for (ITERATE_ITEMS(HTTP->hosts, host, nextHost)) {
+        if (host->defaultRoute) {
+            addTrace(traces, host->defaultRoute->trace);
+        }
+        for (ITERATE_ITEMS(host->routes, route, nextRoute)) {
+            addTrace(traces, route->trace);
+        }
+    }
+    for (sp = state; sp; sp = sp->prev) {
+        if (sp->route) {
+            addTrace(traces, sp->route->trace);
+        }
+    }
+    for (ITERATE_ITEMS(traces, trace, next)) {
+        if (relocateLogPath(&trace->path, jail) < 0) {
+            return MPR_ERR_BAD_STATE;
+        }
+    }
+    return 0;
+}
+
+
+static int changeRoot(MaState *state, cchar *dir)
+{
+    if (relocateLogs(state, dir) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (chroot(dir) < 0) {
         if (errno == EPERM) {
             mprLog("error appweb", 0, "Must be super user to use chroot");
@@ -746,7 +879,7 @@ PUBLIC int maChangeRoot(cchar *dir)
         }
         return MPR_ERR_CANT_ACCESS;
     }
-    //  Keep the working directory inside the jail
+    // Keep the working directory inside the jail
     if (chdir("/") < 0) {
         mprLog("error appweb", 0, "Cannot change directory to the root of %s, errno %d", dir, errno);
         return MPR_ERR_CANT_ACCESS;
@@ -754,6 +887,14 @@ PUBLIC int maChangeRoot(cchar *dir)
     chrooted = 1;
     mprLog("info appweb", 2, "Chroot to: \"%s\"", dir);
     return 0;
+}
+#endif /* ME_UNIX_LIKE */
+
+
+PUBLIC int maChangeRoot(cchar *dir)
+{
+#if ME_UNIX_LIKE
+    return changeRoot(NULL, dir);
 #else
     mprLog("error appweb", 0, "Chroot is not supported on this operating system");
     return MPR_ERR_BAD_STATE;
@@ -784,15 +925,16 @@ static int chrootDirective(MaState *state, cchar *key, cchar *value)
     char   *home;
 
     home = httpMakePath(state->route, state->configDir, value);
-    if (chdir(home) < 0) {
-        mprLog("error appweb config", 0, "Cannot change working directory to %s", home);
-        return MPR_ERR_CANT_OPEN;
-    }
     if (state->route->flags & HTTP_ROUTE_NO_LISTEN) {
         /* Not running a web server */
+        if (chdir(home) < 0) {
+            mprLog("error appweb config", 0, "Cannot change working directory to %s", home);
+            return MPR_ERR_CANT_OPEN;
+        }
         mprLog("info appweb config", 2, "Change directory to: \"%s\"", home);
     } else {
-        if (maChangeRoot(home) < 0) {
+        // Relative log paths resolve from the current directory, so change root first
+        if (changeRoot(state, home) < 0) {
             return MPR_ERR_BAD_SYNTAX;
         }
         /*
@@ -821,11 +963,16 @@ static int chrootDirective(MaState *state, cchar *key, cchar *value)
  */
 static int closeDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (state->prev == 0) {
-        mprLog("error appweb config", 0, "Too many closing blocks. At line %d in %s", state->lineNumber,
-               state->filename);
+    if (maCheckBlockClose(state, key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    closeBlock(state);
+    return 0;
+}
+
+
+static void closeBlock(MaState *state)
+{
     /*
         The order of route finalization will be from the inside. Route finalization causes the route to be added
         to the enclosing host. This ensures that nested routes are defined BEFORE outer/enclosing routes.
@@ -834,7 +981,6 @@ static int closeDirective(MaState *state, cchar *key, cchar *value)
         httpFinalizeRoute(state->route);
     }
     maPopState(state);
-    return 0;
 }
 
 
@@ -872,6 +1018,10 @@ static int conditionDirective(MaState *state, cchar *key, cchar *value)
 
     if (!maTokenize(state, value, "%! ?S ?*", &not, &name, &details)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if ((scaselessmatch(name, "auth") || scaselessmatch(name, "allowDeny")) &&
+        httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
     }
     return addCondition(state, name, details, not ? HTTP_ROUTE_NOT : 0);
 }
@@ -957,7 +1107,10 @@ static int defenseDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?*", &name, &args)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpAddDefense(name, NULL, args);
+    if (httpAddDefense(name, NULL, args) < 0) {
+        mprLog("error appweb config", 0, "Defense \"%s\" names an unknown remedy", name);
+        return MPR_ERR_BAD_STATE;
+    }
     return 0;
 }
 #endif
@@ -975,12 +1128,15 @@ static int defaultLanguageDirective(MaState *state, cchar *key, cchar *value)
  */
 static int denyDirective(MaState *state, cchar *key, cchar *value)
 {
-    char *from, *spec;
+    cchar *client;
 
-    if (!maTokenize(state, value, "%S %S", &from, &spec)) {
+    if ((client = getClientAddress(state, key, value)) == 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetAuthDeny(state->auth, spec);
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    httpSetAuthDeny(state->auth, client);
     return addCondition(state, "allowDeny", 0, 0);
 }
 
@@ -1041,7 +1197,7 @@ static int elseDirective(MaState *state, cchar *key, cchar *value)
         mprLog("error appweb config", 0, "<else> without <if>. At line %d in %s", state->lineNumber, state->filename);
         return MPR_ERR_BAD_SYNTAX;
     }
-    // The else branch runs only when the if branch did not and the enclosing block is itself enabled
+    // Enabled only if the if branch was not and the enclosing block is
     state->enabled = state->prev->enabled && !state->enabled;
     return 0;
 }
@@ -1100,7 +1256,10 @@ static int errorLogDirective(MaState *state, cchar *key, cchar *value)
             option = ssplit(option, " =\t,", &ovalue);
             ovalue = strim(ovalue, "\"'", MPR_TRIM_BOTH);
             if (smatch(option, "size")) {
-                size = (ssize) httpGetNumber(ovalue);
+                if (httpGetSize(ovalue, &size) < 0) {
+                    mprLog("error appweb config", 0, "%s size %s does not fit this platform", key, ovalue);
+                    return MPR_ERR_BAD_SYNTAX;
+                }
 
             } else if (smatch(option, "level")) {
                 level = atoi(ovalue);
@@ -1298,13 +1457,20 @@ static int ignoreEncodingErrorsDirective(MaState *state, cchar *key, cchar *valu
 
 
 /*
-    <Include pattern>
+    Include pattern
+    IncludeOptional pattern
+
+    A pattern that matches no file is an error because the missing files usually carry authentication and access
+    rules. IncludeOptional accepts a pattern that matches nothing and a file that does not exist.
  */
 static int includeDirective(MaState *state, cchar *key, cchar *value)
 {
     MprList *includes;
     char    *path, *pattern, *include;
+    bool    optional;
     int     next;
+
+    optional = scaselessmatch(key, "IncludeOptional");
 
     /*
         Must use %S and not %P because the path is relative to the appweb.conf file and not to the route home
@@ -1315,6 +1481,9 @@ static int includeDirective(MaState *state, cchar *key, cchar *value)
     value = mprGetAbsPath(mprJoinPath(state->configDir, httpExpandRouteVars(state->route, value)));
 
     if (strpbrk(value, "^$*+?([|{") == 0) {
+        if (optional && !mprPathExists(value, R_OK)) {
+            return 0;
+        }
         if (maParseFile(state, value) < 0) {
             return MPR_ERR_CANT_OPEN;
         }
@@ -1323,6 +1492,11 @@ static int includeDirective(MaState *state, cchar *key, cchar *value)
         path = stemplate(path, state->route->vars);
         pattern = mprGetPathBase(value);
         includes = mprGlobPathFiles(path, pattern, 0);
+        if (mprGetListLength(includes) == 0 && !optional) {
+            mprLog("error appweb config", 0, "Include pattern \"%s\" matches no file. Use IncludeOptional if this is "
+                   "intended. At line %d in %s", value, state->lineNumber, state->filename);
+            return MPR_ERR_CANT_FIND;
+        }
         for (ITERATE_ITEMS(includes, include, next)) {
             if (maParseFile(state, include) < 0) {
                 return MPR_ERR_CANT_OPEN;
@@ -1349,8 +1523,10 @@ static int indexOrderDirective(MaState *state, cchar *key, cchar *value)
     dir->sortField = 0;
     if (scaselessmatch(option, "ascending")) {
         dir->sortOrder = 1;
-    } else {
+    } else if (scaselessmatch(option, "descending")) {
         dir->sortOrder = -1;
+    } else {
+        return configError(state, key);
     }
     if (dir->sortField) {
         dir->sortField = sclone(dir->sortField);
@@ -1392,6 +1568,7 @@ static int ifDirective(MaState *state, cchar *key, cchar *value)
     int cond;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     state->conditional = 1;
     if (state->enabled) {
         if ((cond = conditionalDefinition(state, value)) < 0) {
@@ -1411,6 +1588,21 @@ static int inactivityTimeoutDirective(MaState *state, cchar *key, cchar *value)
     if (!mprGetDebugMode()) {
         httpGraduateLimits(state->route, 0);
         state->route->limits->inactivityTimeout = httpGetTicks(value);
+    }
+    return 0;
+}
+
+
+// Limits read before routing come from the first host's default route on the endpoint. Elsewhere they are refused.
+static int connectionLimit(MaState *state, cchar *key)
+{
+    HttpHost *host;
+
+    host = state->host;
+    if (state->route != host->defaultRoute || (host->parent && !host->defaultEndpoint)) {
+        mprLog("error appweb config", 0, "%s applies to connections and cannot be set inside a Route or a "
+               "VirtualHost without its own Listen. At line %d in %s", key, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
     }
     return 0;
 }
@@ -1438,7 +1630,13 @@ static int limitPacketDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitCacheDirective(MaState *state, cchar *key, cchar *value)
 {
-    mprSetCacheLimits(state->host->responseCache, 0, 0, httpGetNumber(value), 0);
+    ssize size;
+
+    if (httpGetSize(value, &size) < 0) {
+        mprLog("error appweb config", 0, "%s %s does not fit this platform", key, value);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    mprSetCacheLimits(state->host->responseCache, 0, 0, size, 0);
     return 0;
 }
 
@@ -1470,6 +1668,9 @@ static int limitChunkDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitClientsDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpCheckDefense(key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -1484,6 +1685,9 @@ static int limitClientsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitConnectionsDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->connectionsMax = httpGetInt(value);
     return 0;
@@ -1495,8 +1699,8 @@ static int limitConnectionsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitConnectionsPerClientDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (httpCheckDefense(key) < 0) {
-        return MPR_ERR_BAD_SYNTAX;
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
     }
     httpGraduateLimits(state->route, 0);
     state->route->limits->connectionsPerClientMax = httpGetInt(value);
@@ -1523,6 +1727,9 @@ static int limitFrameDirective(MaState *state, cchar *key, cchar *value)
 #if ME_HTTP_HTTP2
     int size;
 
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     size = httpGetInt(value);
     // RFC 9113 4.2: SETTINGS_MAX_FRAME_SIZE lies between 16K and 16M - 1
@@ -1547,6 +1754,9 @@ static int limitFrameDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitKeepAliveDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->keepAliveMax = httpGetInt(value);
     return 0;
@@ -1562,7 +1772,10 @@ static int limitMemoryDirective(MaState *state, cchar *key, cchar *value)
 {
     ssize maxMem;
 
-    maxMem = (ssize) httpGetNumber(value);
+    if (httpGetSize(value, &maxMem) < 0) {
+        mprLog("error appweb config", 0, "%s %s does not fit this platform", key, value);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetMemLimits(maxMem / 100 * 85, maxMem, -1);
     return 0;
 }
@@ -1573,9 +1786,6 @@ static int limitMemoryDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitProcessesDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (httpCheckDefense(key) < 0) {
-        return MPR_ERR_BAD_SYNTAX;
-    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->processMax = httpGetInt(value);
     return 0;
@@ -1587,6 +1797,9 @@ static int limitProcessesDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitRequestsPerClientDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpCheckDefense(key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -1634,6 +1847,9 @@ static int limitRequestFormCountDirective(MaState *state, cchar *key, cchar *val
  */
 static int limitRequestHeaderLinesDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->headerMax = httpGetInt(value);
     return 0;
@@ -1645,6 +1861,9 @@ static int limitRequestHeaderLinesDirective(MaState *state, cchar *key, cchar *v
  */
 static int limitRequestHeaderDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->headerSize = httpGetInt(value);
     return 0;
@@ -1679,6 +1898,9 @@ static int limitSessionsDirective(MaState *state, cchar *key, cchar *value)
 static int limitStreamsDirective(MaState *state, cchar *key, cchar *value)
 {
 #if ME_HTTP_HTTP2
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->streamsMax = httpGetInt(value);
     state->route->limits->txStreamsMax = httpGetInt(value);
@@ -1695,6 +1917,9 @@ static int limitStreamsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitUriDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->uriSize = httpGetInt(value);
     return 0;
@@ -1742,6 +1967,9 @@ static int limitWindowDirective(MaState *state, cchar *key, cchar *value)
 #if ME_HTTP_HTTP2
     int size;
 
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     size = httpGetInt(value);
     if (size > (1024 * 1024)) {
@@ -1791,6 +2019,9 @@ static int listenDirective(MaState *state, cchar *key, cchar *value)
     multiple = address = 0;
     if (!maTokenize(state, value, "%S ?S", &address, &multiple)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if (multiple && !smatch(multiple, "multiple")) {
+        return configError(state, key);
     }
     if (mprParseSocketAddress(address, &ip, &port, NULL, 80) < 0) {
         mprLog("error appweb config", 0, "Bad Listen directive: %s", address);
@@ -1842,6 +2073,9 @@ static int listenSecureDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?S", &address, &multiple)) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    if (multiple && !smatch(multiple, "multiple")) {
+        return configError(state, key);
+    }
     if (mprParseSocketAddress(address, &ip, &port, NULL, 443) < 0) {
         mprLog("error appweb config", 0, "Bad ListenSecure directive: %s", address);
         return -1;
@@ -1854,7 +2088,9 @@ static int listenSecureDirective(MaState *state, cchar *key, cchar *value)
     if (smatch(multiple, "multiple")) {
         endpoint->multiple = 1;
     }
-    checkSsl(state);
+    if (checkSsl(state, 0) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
 
     host = state->host;
     httpAddHostToEndpoint(endpoint, host);
@@ -2069,12 +2305,8 @@ static int memoryPolicyDirective(MaState *state, cchar *key, cchar *value)
         return MPR_ERR_BAD_SYNTAX;
     }
     if (scmp(policy, "restart") == 0) {
-#if VXWORKS
-        flags = MPR_ALLOC_POLICY_RESTART;
-#else
-        /* Appman will restart */
+        // Exit so the supervisor can restart the server
         flags = MPR_ALLOC_POLICY_EXIT;
-#endif
 
     } else if (scmp(policy, "continue") == 0) {
         flags = MPR_ALLOC_POLICY_PRUNE;
@@ -2107,6 +2339,8 @@ static int methodsDirective(MaState *state, cchar *key, cchar *value)
         httpRemoveRouteMethods(state->route, methods);
     } else if (smatch(cmd, "set")) {
         httpSetRouteMethods(state->route, methods);
+    } else {
+        return configError(state, key);
     }
     return 0;
 }
@@ -2171,6 +2405,9 @@ static int optionsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int orderDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (scaselesscmp(value, "Allow,Deny") == 0) {
         httpSetAuthOrder(state->auth, HTTP_ALLOW_DENY);
     } else if (scaselesscmp(value, "Deny,Allow") == 0) {
@@ -2271,7 +2508,10 @@ static int redirectDirective(MaState *state, cchar *key, cchar *value)
         httpAddRouteCondition(state->route, "secure", path, HTTP_ROUTE_REDIRECT);
 
     } else {
-        alias = httpCreateAliasRoute(state->route, uri, 0, status);
+        if ((alias = httpCreateAliasRoute(state->route, uri, 0, status)) == 0) {
+            mprLog("error appweb config", 0, "Cannot create Redirect route for %s", uri);
+            return MPR_ERR_BAD_SYNTAX;
+        }
         target = (path) ? sfmt("%d %s", status, path) : code;
         httpSetRouteTarget(alias, "redirect", target);
         httpFinalizeRoute(alias);
@@ -2285,6 +2525,9 @@ static int redirectDirective(MaState *state, cchar *key, cchar *value)
  */
 static int requestParseTimeoutDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->requestParseTimeout = httpGetTicks(value);
     return 0;
@@ -2313,6 +2556,26 @@ static int requireDirective(MaState *state, cchar *key, cchar *value)
 
     if (!maTokenize(state, value, "%S ?*", &type, &rest)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+#if !ME_COM_ESP
+    if (state->auth->type && !(state->auth->type->flags & HTTP_AUTH_TYPE_CONDITION) &&
+        scaselesscmp(type, "secure") != 0) {
+        // AuthType app leaves authorization to the application, so Require cannot be enforced
+        mprLog("error appweb config", 0, "Require %s is not enforced under AuthType %s: that type leaves access "
+               "control to the application and this server has no application handler. At line %d in %s",
+               type, state->auth->type->name, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
+    }
+#endif
+    if ((scaselesscmp(type, "ability") == 0 || scaselesscmp(type, "role") == 0 || scaselesscmp(type, "user") == 0) &&
+        (!rest || *strim(rest, " \t,", MPR_TRIM_BOTH) == '\0')) {
+        /* An empty role or ability requirement would admit every authenticated user */
+        mprLog("error appweb config", 0, "Require %s names nothing. At line %d in %s", type, state->lineNumber,
+               state->filename);
+        return MPR_ERR_BAD_STATE;
     }
     if (scaselesscmp(type, "ability") == 0) {
         httpSetAuthRequiredAbilities(state->auth, rest);
@@ -2365,6 +2628,7 @@ static int rerouteDirective(MaState *state, cchar *key, cchar *value)
     int       not;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         if (!maTokenize(state, value, "%!%S", &not, &pattern)) {
             return MPR_ERR_BAD_SYNTAX;
@@ -2434,10 +2698,12 @@ static int roleDirective(MaState *state, cchar *key, cchar *value)
  */
 static int routeDirective(MaState *state, cchar *key, cchar *value)
 {
-    cchar *pattern;
-    int   not;
+    HttpRoute *parent;
+    cchar     *pattern;
+    int       not;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         if (!maTokenize(state, value, "%!%S", &not, &pattern)) {
             return MPR_ERR_BAD_SYNTAX;
@@ -2446,7 +2712,9 @@ static int routeDirective(MaState *state, cchar *key, cchar *value)
             pattern = sreplace(pattern, "${inherit}", state->route->pattern);
         }
         pattern = httpExpandRouteVars(state->route, pattern);
-        state->route = httpCreateInheritedRoute(state->route);
+        parent = state->route;
+        state->route = httpCreateInheritedRoute(parent);
+        parent->children++;
         if (httpSetRoutePattern(state->route, pattern, not ? HTTP_ROUTE_NOT : 0) < 0) {
             return MPR_ERR_BAD_SYNTAX;
         }
@@ -2489,8 +2757,13 @@ static int scriptAliasDirective(MaState *state, cchar *key, cchar *value)
     if (!handler) {
         handler = "cgiHandler";
     }
-    route = httpCreateAliasRoute(state->route, prefix, path, 0);
-    httpSetRouteHandler(route, handler);
+    if ((route = httpCreateAliasRoute(state->route, prefix, path, 0)) == 0) {
+        mprLog("error appweb config", 0, "Cannot create ScriptAlias route for %s", prefix);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (httpSetRouteHandler(route, handler) < 0) {
+        return MPR_ERR_CANT_FIND;
+    }
     httpSetRouteAliasPattern(route, prefix);
     httpSetRouteTarget(route, "run", "$1");
     httpFinalizeRoute(route);
@@ -2510,12 +2783,28 @@ static int serverNameDirective(MaState *state, cchar *key, cchar *value)
 }
 
 
+// SessionCookie options take true or false. Any other spelling is refused.
+static bool parseSessionCookieBoolean(cchar *option, cchar *value, bool *result)
+{
+    if (scaselessmatch(value, "true")) {
+        *result = 1;
+    } else if (scaselessmatch(value, "false")) {
+        *result = 0;
+    } else {
+        mprLog("error appweb config", 0, "Bad SessionCookie %s value \"%s\". Use true or false", option, value);
+        return 0;
+    }
+    return 1;
+}
+
+
 /*
-    SessionCookie [name=NAME] [visible=true] [persist=true]
+    SessionCookie [name=NAME] [visible=true|false] [persist=true|false] [same=lax|strict|none]
  */
 static int sessionCookieDirective(MaState *state, cchar *key, cchar *value)
 {
     char *options, *option, *ovalue, *tok;
+    bool flag;
 
     if (!maTokenize(state, value, "%*", &options)) {
         return MPR_ERR_BAD_SYNTAX;
@@ -2533,16 +2822,32 @@ static int sessionCookieDirective(MaState *state, cchar *key, cchar *value)
         if (!ovalue || *ovalue == '\0') continue;
 
         if (smatch(option, "visible")) {
-            httpSetRouteSessionVisibility(state->route, scaselessmatch(ovalue, "true"));
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteSessionVisibility(state->route, flag);
 
         } else if (smatch(option, "name")) {
             httpSetRouteCookie(state->route, ovalue);
 
         } else if (smatch(option, "persist")) {
-            httpSetRouteCookiePersist(state->route, smatch(ovalue, "true"));
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteCookiePersist(state->route, flag);
+
+        } else if (smatch(option, "secure")) {
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteCookieSecure(state->route, flag);
 
         } else if (smatch(option, "same")) {
-            httpSetRouteCookieSame(state->route, ovalue);
+            if (httpSetRouteCookieSame(state->route, ovalue) < 0) {
+                mprLog("error appweb config", 0, "Bad SessionCookie same value \"%s\". Use lax, strict or none",
+                       ovalue);
+                return MPR_ERR_BAD_SYNTAX;
+            }
 
         } else {
             mprLog("error appweb config", 0, "Unknown SessionCookie option %s", option);
@@ -2652,44 +2957,62 @@ static int sourceDirective(MaState *state, cchar *key, cchar *value)
 
 #if ME_COM_SSL
 
-static void checkSsl(MaState *state)
+static int checkSsl(MaState *state, bool modify)
 {
     HttpRoute *route, *parent;
+    MprList   *inherited;
     int       server;
 
     route = state->route;
     parent = route->parent;
+    inherited = state->top->inheritedSsl;
 
-    /*
-        Inside <ProxyConfig> the object being built is the client side of the connection to the
-        backend, so it takes the client defaults: verify the peer, verify the issuer, and load the
-        system root bundle. A proxy client SSL object does not inherit the enclosing route's listener
-        identity.
-     */
+    // Inside <ProxyConfig> the SSL object is the client side of the backend connection and takes client defaults
     server = (state->flags & MA_PARSE_PROXY_CLIENT) ? 0 : 1;
 
+    if (server && route != state->host->defaultRoute) {
+        /* The handshake applies only the host's TLS policy */
+        mprLog("error appweb config", 0, "SSL directives configure a host and are not valid inside a Route. "
+               "At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (route->ssl == 0) {
         if (server && parent && parent->ssl) {
             route->ssl = mprCloneSsl(parent->ssl);
+            mprAddItem(inherited, parent->ssl);
         } else {
             route->ssl = mprCreateSsl(server);
         }
-    } else {
-        if (server && parent && route->ssl == parent->ssl) {
-            route->ssl = mprCloneSsl(parent->ssl);
-        }
+    } else if (server && parent && route->ssl == parent->ssl) {
+        route->ssl = mprCloneSsl(parent->ssl);
+        mprAddItem(inherited, parent->ssl);
+
+    } else if (server && modify && mprLookupItem(inherited, route->ssl) >= 0) {
+        // Virtual hosts inherit TLS settings at creation, so later changes would apply only to the parent
+        mprLog("error appweb config", 0, "SSL directive follows a VirtualHost that inherited this host's TLS "
+               "configuration. Move it before the <VirtualHost> block. At line %d in %s",
+               state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
     }
+    return 0;
 }
 
 
 static int sslCaCertificatePathDirective(MaState *state, cchar *key, cchar *value)
 {
+#if !ME_COM_OPENSSL
+    mprLog("error appweb config", 0, "SSLCACertificatePath %s is supported by the OpenSSL provider only. "
+           "Use SSLCACertificateFile with a bundle", value);
+    return MPR_ERR_BAD_STATE;
+#else
     char *path;
 
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2697,6 +3020,7 @@ static int sslCaCertificatePathDirective(MaState *state, cchar *key, cchar *valu
     }
     mprSetSslCaPath(state->route->ssl, path);
     return 0;
+#endif
 }
 
 
@@ -2707,7 +3031,9 @@ static int sslCaCertificateFileDirective(MaState *state, cchar *key, cchar *valu
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2728,7 +3054,9 @@ static int sslCaRevocationFileDirective(MaState *state, cchar *key, cchar *value
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2748,7 +3076,9 @@ static int sslCaRevocationFileDirective(MaState *state, cchar *key, cchar *value
  */
 static int sslCaRevocationCheckDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (smatch(value, "chain")) {
         mprSetSslRevokeChain(state->route->ssl, 1);
     } else if (smatch(value, "leaf")) {
@@ -2768,7 +3098,9 @@ static int sslCertificateFileDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2795,7 +3127,9 @@ static int sslCertificateKeyFileDirective(MaState *state, cchar *key, cchar *val
             return MPR_ERR_CANT_FIND;
         }
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetSslKeyFile(state->route->ssl, path);
     return 0;
 }
@@ -2805,7 +3139,9 @@ static int sslCipherSuiteDirective(MaState *state, cchar *key, cchar *value)
 {
     cchar *cipher;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if ((cipher = mprGetSslInsecureCipher(value)) != 0) {
         mprLog("error appweb config", 0, "Insecure cipher \"%s\" is not permitted", cipher);
         return MPR_ERR_BAD_SYNTAX;
@@ -2820,11 +3156,17 @@ static int sslCipherSuiteDirective(MaState *state, cchar *key, cchar *value)
  */
 static int sslVerifyClientDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (smatch(value, "on")) {
         value = "require";
     } else if (smatch(value, "off")) {
         value = "none";
+    }
+    if (!smatch(value, "none") && !smatch(value, "optional") && !smatch(value, "require")) {
+        mprLog("error appweb config", 0, "Unknown SSLVerifyClient value \"%s\". Use none, optional or require.", value);
+        return MPR_ERR_BAD_SYNTAX;
     }
     mprVerifySslPeer(state->route->ssl, value);
     return 0;
@@ -2834,10 +3176,21 @@ static int sslVerifyClientDirective(MaState *state, cchar *key, cchar *value)
 /*
     SSLVerifyDepth N
  */
+#define MA_MAX_SSL_DEPTH 100                /* Longest certificate chain a listener will verify */
+
 static int sslVerifyDepthDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
-    mprVerifySslDepth(state->route->ssl, (int) stoi(value));
+    int64 depth;
+
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (!snumber(value) || (depth = stoi(value)) < 0 || depth > MA_MAX_SSL_DEPTH) {
+        mprLog("error appweb config", 0, "Bad SSLVerifyDepth value \"%s\". Use a number from 0 to %d.", value,
+               MA_MAX_SSL_DEPTH);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    mprVerifySslDepth(state->route->ssl, (int) depth);
     return 0;
 }
 
@@ -2849,7 +3202,9 @@ static int sslVerifyIssuerDirective(MaState *state, cchar *key, cchar *value)
 {
     bool on;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (!maTokenize(state, value, "%B", &on)) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -2866,7 +3221,9 @@ static int sslProtocolDirective(MaState *state, cchar *key, cchar *value)
     char *word, *tok;
     int  mask, protoMask;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     protoMask = 0;
     word = stok(sclone(value), " \t", &tok);
     while (word) {
@@ -2909,8 +3266,19 @@ static int sslProtocolDirective(MaState *state, cchar *key, cchar *value)
         } else if (scaselesscmp(word, "ALL") == 0) {
             protoMask &= ~(MPR_PROTO_ALL & ~mask);
             protoMask |= (MPR_PROTO_ALL & mask);
+
+        } else {
+            mprLog("error appweb config", 0, "Unknown SSLProtocol value \"%s\". At line %d in %s", word,
+                   state->lineNumber, state->filename);
+            return MPR_ERR_BAD_SYNTAX;
         }
         word = stok(0, " \t", &tok);
+    }
+    if (!(protoMask & (MPR_PROTO_TLSV1_2 | MPR_PROTO_TLSV1_3))) {
+        /* Older protocols are refused by both providers */
+        mprLog("error appweb config", 0, "SSLProtocol enables no supported protocol: TLSv1.2 or TLSv1.3 is required. "
+               "At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
     }
     mprSetSslProtocols(state->route->ssl, protoMask);
     return 0;
@@ -2929,8 +3297,16 @@ static int sslPreload(MaState *state, cchar *key, cchar *value)
 
 static int sslEngine(MaState *state, cchar *key, cchar *value)
 {
+#if !ME_COM_OPENSSL
+    mprLog("error appweb config", 0, "SSLEngine is supported by the OpenSSL provider only");
+    return MPR_ERR_BAD_STATE;
+#else
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetSslDevice(state->route->ssl, value);
     return 0;
+#endif
 }
 #endif /* ME_COM_SSL */
 
@@ -3025,13 +3401,18 @@ static int traceDirective(MaState *state, cchar *key, cchar *value)
 
 PUBLIC int maTraceDirective(MaState *state, HttpTrace *trace, cchar *key, cchar *value)
 {
-    char *option, *ovalue, *tok;
+    char  *option, *ovalue, *tok;
+    ssize size;
 
     for (option = stok(sclone(value), " \t", &tok); option; option = stok(0, " \t", &tok)) {
         option = ssplit(option, " =\t,", &ovalue);
         ovalue = strim(ovalue, "\"'", MPR_TRIM_BOTH);
         if (smatch(option, "content")) {
-            httpSetTraceContentSize(trace, (ssize) httpGetNumber(ovalue));
+            if (httpGetSize(ovalue, &size) < 0) {
+                mprLog("error appweb config", 0, "%s content %s does not fit this platform", key, ovalue);
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetTraceContentSize(trace, size);
         } else {
             httpSetTraceEventLevel(trace, option, atoi(ovalue));
         }
@@ -3097,7 +3478,10 @@ PUBLIC int maTraceLogDirective(MaState *state, HttpTrace *trace, cchar *key, cch
                 level = (int) stoi(ovalue);
 
             } else if (smatch(option, "size")) {
-                size = (ssize) httpGetNumber(ovalue);
+                if (httpGetSize(ovalue, &size) < 0) {
+                    mprLog("error appweb config", 0, "%s size %s does not fit this platform", key, ovalue);
+                    return MPR_ERR_BAD_SYNTAX;
+                }
 
             } else if (smatch(option, "formatter")) {
                 formatter = ovalue;
@@ -3227,13 +3611,18 @@ static int userAccountDirective(MaState *state, cchar *key, cchar *value)
  */
 static int virtualHostDirective(MaState *state, cchar *key, cchar *value)
 {
+    HttpRoute *parent;
+
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         /*
             Inherit the current default route configuration (only)
             Other routes are not inherited due to the reset routes below
          */
-        state->route = httpCreateInheritedRoute(httpGetHostDefaultRoute(state->host));
+        parent = httpGetHostDefaultRoute(state->host);
+        state->route = httpCreateInheritedRoute(parent);
+        parent->children++;
         state->auth = state->route->auth;
         state->host = httpCloneHost(state->host);
         httpSetRouteHost(state->route, state->host);
@@ -3265,6 +3654,9 @@ static int closeVirtualHostDirective(MaState *state, cchar *key, cchar *value)
     char         *addresses, *tok;
     int          port;
 
+    if (maCheckBlockClose(state, key) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (state->enabled) {
         if (state->endpoints && *state->endpoints) {
             for (addresses = sclone(state->endpoints); (address = stok(addresses, " \t,", &tok)) != 0 ;
@@ -3282,7 +3674,7 @@ static int closeVirtualHostDirective(MaState *state, cchar *key, cchar *value)
             }
         }
     }
-    closeDirective(state, key, value);
+    closeBlock(state);
     return 0;
 }
 
@@ -3342,7 +3734,12 @@ static int limitWebSocketsPacketDirective(MaState *state, cchar *key, cchar *val
  */
 static int uploadDirDirective(MaState *state, cchar *key, cchar *value)
 {
-    httpSetRouteUploadDir(state->route, httpMakePath(state->route, state->configDir, value));
+    cchar *path;
+
+    path = httpMakePath(state->route, state->configDir, value);
+    httpSetRouteUploadDir(state->route, path);
+    // Publish the absolute path: a CGI program runs in its script's directory, where the relative form does not resolve
+    httpSetRouteVar(state->route, "UPLOAD_DIR", path);
     return 0;
 }
 
@@ -3476,9 +3873,7 @@ static int conditionalDefinition(MaState *state, cchar *key)
 #if ME_UNIX_LIKE
             result = ME_COM_FAST;
 #else
-            /*
-                The FastCGI and proxy handlers are on Unix only.
-             */
+            // FastCGI and proxy are Unix only
             result = 0;
 #endif
 
@@ -3510,6 +3905,10 @@ static int conditionalDefinition(MaState *state, cchar *key)
 
         } else if (scaselessmatch(key, "BASIC")) {
             result = ME_HTTP_BASIC;
+        } else if (scaselessmatch(key, "CACHE")) {
+            result = ME_HTTP_CACHE;
+        } else if (scaselessmatch(key, "DEFENSE")) {
+            result = ME_HTTP_DEFENSE;
         } else if (scaselessmatch(key, "DIGEST")) {
             result = ME_HTTP_DIGEST;
         } else if (scaselessmatch(key, "DIR")) {
@@ -3517,7 +3916,6 @@ static int conditionalDefinition(MaState *state, cchar *key)
         } else if (scaselessmatch(key, "HTTP2")) {
             result = ME_HTTP_HTTP2;
         } else if (scaselessmatch(key, "PAM")) {
-            //  The guard the PAM auth store is compiled under
             result = ME_COMPILER_HAS_PAM && ME_HTTP_PAM;
         } else if (scaselessmatch(key, "UPLOAD")) {
             result = ME_HTTP_UPLOAD;
@@ -3616,6 +4014,7 @@ static MaState *createState(void)
     state->enabled = 1;
     state->lineNumber = 0;
     state->auth = state->route->auth;
+    state->inheritedSsl = mprCreateList(0, 0);
     return state;
 }
 
@@ -3644,6 +4043,22 @@ PUBLIC MaState *maPushState(MaState *prev)
 }
 
 
+PUBLIC int maCheckBlockClose(MaState *state, cchar *key)
+{
+    if (state->prev == 0 || state->block == 0) {
+        mprLog("error appweb config", 0, "Too many closing blocks. At line %d in %s", state->lineNumber,
+               state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (!scaselessmatch(key + 2, state->block)) {
+        mprLog("error appweb config", 0, "Mismatched block end \"%s>\" closes \"<%s\". At line %d in %s",
+               key, state->block, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    return 0;
+}
+
+
 PUBLIC MaState *maPopState(MaState *state)
 {
     if (state->prev == 0) {
@@ -3669,10 +4084,12 @@ static void manageState(MaState *state, int flags)
         mprMark(state->configDir);
         mprMark(state->filename);
         mprMark(state->endpoints);
+        mprMark(state->block);
         mprMark(state->prev);
         mprMark(state->top);
         mprMark(state->current);
         mprMark(state->data);
+        mprMark(state->inheritedSsl);
     }
 }
 
@@ -3861,6 +4278,7 @@ static int parseInit(void)
     maAddDirective("IgnoreEncodingErrors", ignoreEncodingErrorsDirective);
     maAddDirective("InactivityTimeout", inactivityTimeoutDirective);
     maAddDirective("Include", includeDirective);
+    maAddDirective("IncludeOptional", includeDirective);
     maAddDirective("LimitCache", limitCacheDirective);
     maAddDirective("LimitCacheItem", limitCacheItemDirective);
     maAddDirective("LimitChunk", limitChunkDirective);
@@ -4153,7 +4571,8 @@ typedef struct Cgi {
     MprOff declaredLength;              /**< Content-Length declared by the CGI, or negative if none */
     MprOff bodyBytes;                   /**< Body bytes forwarded from the CGI to the client */
     int seenHeader;                     /**< Parsed response header from CGI */
-    int deferStart;                     /**< Start the CGI once a body of undeclared length is received */
+    int deferStart;                     /**< Start the CGI once a held body is received */
+    int reserved;                       /**< Holds a LimitProcesses slot */
 } Cgi;
 
 /*********************************** Forwards *********************************/
@@ -4169,6 +4588,8 @@ static int copyParams(HttpStream *stream, cchar **envv, int index, MprJson *para
 static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, cchar *prefix);
 static void manageCgi(Cgi *cgi, int flags);
 static void readFromCgi(Cgi *cgi, int channel);
+static void releaseCgiProcess(HttpStream *stream);
+static bool reserveCgiProcess(HttpStream *stream);
 
 #if ME_DEBUG
 static void traceCGIData(MprCmd *cmd, char *src, ssize size);
@@ -4177,6 +4598,9 @@ static void traceCGIData(MprCmd *cmd, char *src, ssize size);
     #define traceData(cmd, src, size)
 #endif
 
+#if ME_UNIX_LIKE
+static bool isRunnable(MprCmd *cmd, cchar *program);
+#endif
 #if ME_WIN_LIKE || VXWORKS
 static void findExecutable(HttpStream *stream, char **program, char **script, char **bangScript, cchar *fileName);
 #endif
@@ -4204,26 +4628,15 @@ static int openCgi(HttpQueue *q)
 {
     HttpStream *stream;
     Cgi        *cgi;
-    int        nproc;
 
     stream = q->stream;
-    if ((nproc = (int) httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 1)) > stream->limits->processMax) {
-        httpMonitorEvent(q->stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
-        httpLogStream(stream, "cgi.limit.error", "error",
-                "msg=\"Too many concurrent processes\", activeProcesses=%d, maxProcesses=%d",
-                nproc - 1, stream->limits->processMax);
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Server overloaded");
-        return MPR_ERR_CANT_OPEN;
-    }
     if ((cgi = mprAllocObj(Cgi, manageCgi)) == 0) {
         /* Normal mem handler recovery */
-        httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
         return MPR_ERR_MEMORY;
     }
     httpTrimExtraPath(stream);
     httpMapFile(stream);
-    if (stream->tx->filename == 0) {
-        httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
+    if (stream->error || stream->tx->filename == 0) {
         return MPR_ERR_CANT_OPEN;
     }
     q->queueData = q->pair->queueData = cgi;
@@ -4263,8 +4676,44 @@ static void closeCgi(HttpQueue *q)
             mprDestroyCmd(cmd);
             cgi->cmd = 0;
         }
-        httpMonitorEvent(q->stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
+        if (cgi->reserved) {
+            cgi->reserved = 0;
+            releaseCgiProcess(q->stream);
+        }
     }
+}
+
+
+// Reserve a process against the server-wide LimitProcesses count
+static bool reserveCgiProcess(HttpStream *stream)
+{
+    Http *http;
+    int  nproc;
+
+    http = stream->http;
+    mprGlobalLock();
+    if ((nproc = http->activeProcesses + 1) <= stream->limits->processMax) {
+        http->activeProcesses = nproc;
+    }
+    mprGlobalUnlock();
+    if (nproc > stream->limits->processMax) {
+        httpLogStream(stream, "cgi.limit.error", "error",
+                "msg=\"Too many concurrent processes\", activeProcesses=%d, maxProcesses=%d",
+                nproc - 1, stream->limits->processMax);
+        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Server overloaded");
+        return 0;
+    }
+    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 1);
+    return 1;
+}
+
+
+static void releaseCgiProcess(HttpStream *stream)
+{
+    mprGlobalLock();
+    stream->http->activeProcesses--;
+    mprGlobalUnlock();
+    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
 }
 
 
@@ -4292,12 +4741,17 @@ static void startCgi(HttpQueue *q)
     route = rx->route;
     tx = stream->tx;
 
-    /*
-        Receive undeclared-length bodies fully before starting CGI so CONTENT_LENGTH has the decoded size.
-     */
-    if (rx->length < 0 && !rx->eof) {
+    // Buffer unknown lengths to compute CONTENT_LENGTH, and small bodies so slow uploads do not hold a process slot
+    if (!rx->eof && (rx->length < 0 ||
+            (stream->limits->rxFormSize != HTTP_UNLIMITED && rx->length <= stream->limits->rxFormSize))) {
         cgi->deferStart = 1;
         return;
+    }
+    if (!cgi->reserved) {
+        if (!reserveCgiProcess(stream)) {
+            return;
+        }
+        cgi->reserved = 1;
     }
     /*
         The command uses the stream dispatcher. This serializes all I/O for both the stream and the CGI gateway.
@@ -4319,9 +4773,7 @@ static void startCgi(HttpQueue *q)
     fileName = argv[0];
     baseName = mprGetPathBase(fileName);
 
-    /*
-        Parse nph output as CGI under HTTP/2, which cannot forward raw HTTP/1 headers.
-     */
+    // Parse nph output as CGI under HTTP/2, which cannot forward raw HTTP/1 headers
     if ((strncmp(baseName, "nph-", 4) == 0 ||
         (strlen(baseName) > 4 && strcmp(&baseName[strlen(baseName) - 4], "-nph") == 0)) && stream->net->protocol < 2) {
         /* Pretend we've seen the header for Non-parsed Header CGI programs */
@@ -4332,6 +4784,9 @@ static void startCgi(HttpQueue *q)
         Build environment variables
      */
     httpCreateCGIParams(stream);
+    if (!maCheckCgiParamNames(stream, rx->params, route->envPrefix)) {
+        return;
+    }
     varCount = mprGetHashLength(rx->headers) + mprGetHashLength(rx->svars) + mprGetJsonLength(rx->params) +
         (int) (sizeof(inheritEnv) / sizeof(inheritEnv[0])) + 1;
     if ((envv = mprAlloc((varCount + 1) * sizeof(char*))) != 0) {
@@ -4359,6 +4814,13 @@ static void startCgi(HttpQueue *q)
         httpError(stream, HTTP_CODE_NOT_FOUND, "Route check failed for CGI: %s, URI %s", fileName, rx->uri);
         return;
     }
+#if ME_UNIX_LIKE
+    // Refuse here so the miss is traced with the request
+    if (!isRunnable(cmd, argv[0])) {
+        httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot run CGI process: %s, URI %s", fileName, rx->uri);
+        return;
+    }
+#endif
     // A new process group lets shutdown stop the script and its children.
     if (mprStartCmd(cmd, argc, argv, envv,
                     MPR_CMD_IN | MPR_CMD_OUT | MPR_CMD_ERR | MPR_CMD_NEW_SESSION | MPR_CMD_EXACT_ENV) < 0) {
@@ -4369,6 +4831,21 @@ static void startCgi(HttpQueue *q)
     mprCreateLocalEvent(stream->dispatcher, "cgi-win", 10, waitForCgi, cgi, MPR_EVENT_CONTINUOUS);
 #endif
 }
+
+
+#if ME_UNIX_LIKE
+// Test if mprStartCmd would find the program: present, executable and not a directory
+static bool isRunnable(MprCmd *cmd, cchar *program)
+{
+    MprPath info;
+    cchar   *path;
+
+    if ((path = mprSearchPath(program, MPR_SEARCH_EXE, cmd->searchPath, NULL)) == 0) {
+        return 0;
+    }
+    return !(mprGetPathInfo(path, &info) == 0 && info.isDir);
+}
+#endif
 
 
 #if ME_WIN_LIKE
@@ -4422,8 +4899,18 @@ static void browserToCgiData(HttpQueue *q, HttpPacket *packet)
             httpFinalizeInput(stream);
         }
     }
+    // A deferred body is held in memory without flow control, so it is bounded. Larger bodies must declare a length
+    if (cgi->deferStart && stream->limits->rxFormSize != HTTP_UNLIMITED &&
+        cgi->writeq->count + httpGetPacketLength(packet) > stream->limits->rxFormSize) {
+        if (!stream->error) {
+            httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                (int64) stream->limits->rxFormSize);
+        }
+        httpDiscardQueueData(cgi->writeq, 1);
+        return;
+    }
     httpPutForService(cgi->writeq, packet, HTTP_SCHEDULE_QUEUE);
-
     if (cgi->deferStart && (packet->flags & HTTP_PACKET_END) && !stream->error) {
         cgi->deferStart = 0;
         startCgi(q);
@@ -4431,10 +4918,8 @@ static void browserToCgiData(HttpQueue *q, HttpPacket *packet)
     }
 
     /*
-        Body packets are passed to this routine directly, so stream->readq->count never rises and the generic
-        room test upstream always finds space no matter how far behind the gateway is. Suspend the read queue
-        while the gateway is behind; browserToCgiService resumes it as the gateway drains, once the gateway
-        is running.
+        Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while
+        the gateway is behind; browserToCgiService resumes it as the gateway drains.
      */
     if (cgi->cmd && cgi->writeq->count >= cgi->writeq->max) {
         httpSuspendQueue(q);
@@ -4509,9 +4994,7 @@ static void browserToCgiService(HttpQueue *q)
             mprDisableCmdEvents(cmd, MPR_CMD_STDIN);
         }
     }
-    /*
-        Resume reading the request body now the gateway has taken what browserToCgiData queued for it.
-     */
+    // Resume reading the request body now the gateway has taken what was queued
     if (q->count < q->max && httpIsQueueSuspended(stream->readq)) {
         httpResumeQueue(stream->readq, 0);
     }
@@ -4657,9 +5140,7 @@ static void readFromCgi(Cgi *cgi, int channel)
             mprCloseCmdFd(cmd, channel);
             if (channel == MPR_CMD_STDOUT) {
                 if (!cgi->seenHeader) {
-                    /*
-                        RFC 3875 requires a header field and blank line; incomplete output is a failed response.
-                     */
+                    // RFC 3875 requires a header field and blank line; incomplete output is a failed response
                     httpError(stream, HTTP_CODE_BAD_GATEWAY, "CGI program ended without a response header");
                     break;
                 }
@@ -4673,9 +5154,7 @@ static void readFromCgi(Cgi *cgi, int channel)
             mprAdjustBufEnd(packet->content, nbytes);
         }
         if (channel == MPR_CMD_STDERR) {
-            /*
-                Log stderr without exposing diagnostics to clients.
-             */
+            // Log stderr without exposing diagnostics to clients
             httpLogStream(stream, "cgi.error", "error", "msg:CGI stderr, uri:%s, details: %s",
                     stream->rx->uri, mprBufToString(packet->content));
             continue;
@@ -4683,7 +5162,8 @@ static void readFromCgi(Cgi *cgi, int channel)
         if (!cgi->seenHeader) {
             if (!maParseCgiResponse(stream, packet->content, "CGI", mprGetCmdFd(cgi->cmd, MPR_CMD_STDOUT) < 0,
                     &cgi->location, &cgi->declaredLength)) {
-                cgi->headers = packet;
+                // Keep a partial header block only while the response is open
+                cgi->headers = (stream->error || tx->finalizedOutput) ? 0 : packet;
                 return;
             }
             cgi->headers = 0;
@@ -4704,10 +5184,8 @@ static void readFromCgi(Cgi *cgi, int channel)
 
 
 /*
-    Reconcile the Content-Length the CGI declared against the body bytes it actually produced.
-    A mismatch mis-frames the response and lets CGI output be read as the head of the next one
-    (request smuggling), so close the connection rather than leave it poisonable.
-    Nothing to reconcile if the server has replaced the CGI response with an error document or redirect.
+    Reconcile the declared Content-Length against the body bytes produced. A mismatch mis-frames the response, so
+    close the connection. Nothing to reconcile if the server replaced the response with an error or redirect.
  */
 static void checkCgiLength(Cgi *cgi)
 {
@@ -4749,20 +5227,14 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
     argc = *argcp;
 
     if (tx->ext) {
-        /*
-            Action is keyed by MIME type, so the extension must be resolved to one first.
-            mprGetMimeProgram matches on the type and its first-character guard makes a mismatch
-            silent: an extension passed here never matches any entry and no interpreter is selected.
-         */
+        // Action is keyed by MIME type, so resolve the extension to one first
         mimeType = mprLookupMime(rx->route->mimeTypes, tx->ext);
         actionProgram = mprGetMimeProgram(rx->route->mimeTypes, mimeType);
         if (actionProgram != 0) {
             argc++;
         }
     }
-    /*
-        Count slots for the end-of-options marker and each + separated ISINDEX term.
-     */
+    // Count slots for the end-of-options marker and each + separated ISINDEX term
     query = (char*) rx->parsedUri->query;
     if (query && !schr(query, '=')) {
         argc += 2;
@@ -4792,9 +5264,7 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
         cp = stok(sclone(query), "+", &tok);
         while (cp) {
             arg = mprUriDecode(cp);
-            /*
-                Reject decoded = and leading - to prevent data or options from entering ISINDEX argv.
-             */
+            // Reject decoded = and leading - so data or options cannot enter ISINDEX argv
             if (schr(arg, '=')) {
                 httpError(stream, HTTP_CODE_BAD_REQUEST, "Bad ISINDEX query for CGI: %s", rx->uri);
                 return MPR_ERR_BAD_ARGS;
@@ -4805,9 +5275,7 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
                 return MPR_ERR_BAD_ARGS;
             }
             if (terms++ == 0) {
-                /*
-                    Add the POSIX end-of-options marker before the first search term.
-                 */
+                // Add the POSIX end-of-options marker before the first search term
                 argv[argind++] = sclone("--");
             }
             argv[argind++] = mprEscapeCmd(arg, 0);
@@ -4873,19 +5341,8 @@ static int copyInner(HttpStream *stream, cchar **envv, int index, cchar *key, cc
 {
     char *cp, *name;
 
-    name = prefix ? sjoin(prefix, key, NULL) : sclone(key);
-    for (cp = name; *cp; cp++) {
-        if (*cp == '-') {
-            *cp = '_';
-        } else {
-            *cp = toupper((uchar) * cp);
-        }
-    }
-    /*
-        Test the name the child would actually receive, after prefixing and conversion. Without this
-        a client-supplied request header sets the matching HTTP_ variable in the child, HTTP_PROXY
-        being the httpoxy case.
-     */
+    name = maMakeCgiVarName(prefix, key);
+    // Test the name the child would receive, after prefixing and conversion, so request headers cannot set it
     if (httpIsCgiVarBlocked(name)) {
         httpLogStream(stream, "cgi.env.filter", "detail",
                 "msg:Dropped unsafe CGI environment variable, var:%s", name);
@@ -4906,18 +5363,22 @@ static int copyInner(HttpStream *stream, cchar **envv, int index, cchar *key, cc
 static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, cchar *prefix)
 {
     MprKey *kp;
+    cchar  *value;
 
     for (ITERATE_KEYS(vars, kp)) {
-        if (!kp->data) {
+        if ((value = kp->data) == 0) {
             continue;
         }
-        /*
-            Exclude hop-by-hop headers and underscore names that alias hyphenated environment variables.
-         */
-        if (vars == stream->rx->headers && (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key))) {
-            continue;
+        if (vars == stream->rx->headers) {
+            // Exclude hop-by-hop headers and underscore names that alias hyphenated variables
+            if (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key)) {
+                continue;
+            }
+            if (scaselessmatch(kp->key, "cookie") && (value = maGetGatewayCookies(stream, value)) == 0) {
+                continue;
+            }
         }
-        index += copyInner(stream, envv, index, kp->key, kp->data, prefix);
+        index += copyInner(stream, envv, index, kp->key, value, prefix);
     }
     envv[index] = 0;
     return index;
@@ -4927,13 +5388,22 @@ static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, 
 static int copyParams(HttpStream *stream, cchar **envv, int index, MprJson *params, cchar *prefix)
 {
     MprJson *param;
+    cchar   *name;
     int     i;
 
     for (ITERATE_JSON(params, param, i)) {
         //  Workaround for large form fields that are also copied as post data
-        if (slen(param->value) <= ME_MAX_RX_FORM_FIELD) {
-            index += copyInner(stream, envv, index, param->name, param->value, prefix);
+        if (slen(param->value) > ME_MAX_RX_FORM_FIELD) {
+            continue;
         }
+        // A parameter may not take the name of a variable the server defines, whatever the prefix
+        name = maMakeCgiVarName(prefix, param->name);
+        if (httpIsCgiParamBlocked(stream, name)) {
+            httpLogStream(stream, "cgi.env.filter", "detail",
+                "msg:Dropped parameter naming a server variable, var:%s", name);
+            continue;
+        }
+        index += copyInner(stream, envv, index, param->name, param->value, prefix);
     }
     envv[index] = 0;
     return index;
@@ -4987,6 +5457,24 @@ PUBLIC int httpCgiInit(Http *http, MprModule *module)
 
 #include    "appweb.h"
 
+/************************************* Code ***********************************/
+/*
+    All gateways withhold the session cookie on authenticated routes. On open routes, forward a same-name
+    backend cookie only if it does not identify a local session.
+ */
+PUBLIC cchar *maGetGatewayCookies(HttpStream *stream, cchar *cookies)
+{
+    HttpRoute *route;
+    cchar     *id, *name;
+
+    route = stream->rx->route;
+    name = route->cookie ? route->cookie : HTTP_SESSION_COOKIE;
+    if ((route->auth && route->auth->type) || ((id = httpGetCookie(stream, name)) != 0 && httpLookupSessionID(id))) {
+        return httpRemoveRequestCookie(cookies, name);
+    }
+    return cookies;
+}
+
 #if ME_COM_CGI || (ME_COM_FAST && ME_UNIX_LIKE)
 
 /********************************** Forwards **********************************/
@@ -5000,31 +5488,36 @@ static bool startsWithHeader(cchar *start, cchar *end);
 PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bool eof, cchar **location,
     MprOff *declaredLength)
 {
-    char    *endHeaders, *headers, *key, *value;
+    char    *endCrlf, *endHeaders, *endLf, *headers, *key, *target, *value;
     int64   length;
     ssize   blen, len;
     int     status;
     bool    hasHeaders, hasStatusLine;
 
-    //  The parser uses string functions, and the buffer may hold padding or the next record past its end
+    // Output after a refused header block or a replaced response must not alter it
+    if (stream->error || stream->tx->finalizedOutput) {
+        return 0;
+    }
+    // The parser uses string functions, so terminate the data
     mprAddNullToBuf(buf);
     headers = mprGetBufStart(buf);
     blen = mprGetBufLength(buf);
 
-    if ((endHeaders = sncontains(headers, "\r\n\r\n", blen)) == NULL) {
-        if ((endHeaders = sncontains(headers, "\n\n", blen)) == NULL) {
-            if (!eof && blen < ME_MAX_HEADERS) {
-
-                return 0;
-            }
-        }
-        len = 2;
-    } else {
+    // The header block ends at the first blank line
+    endCrlf = sncontains(headers, "\r\n\r\n", blen);
+    endLf = sncontains(headers, "\n\n", blen);
+    if (endCrlf && (!endLf || endCrlf < endLf)) {
+        endHeaders = endCrlf;
         len = 4;
+    } else {
+        endHeaders = endLf;
+        len = 2;
     }
-    /*
-        Detect body-only output before changing the buffer.
-     */
+    if (!endHeaders && !eof && blen < ME_MAX_HEADERS) {
+        return 0;
+    }
+    // Detect body-only output before changing the buffer
+    target = 0;
     hasStatusLine = strncmp((char*) buf->start, "HTTP/1.", 7) == 0;
     hasHeaders = endHeaders && startsWithHeader(buf->start, endHeaders);
     if (!hasStatusLine && !hasHeaders) {
@@ -5040,7 +5533,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
     }
     if (endHeaders) {
         while (mprGetBufLength(buf) > 0 && buf->start[0] && (buf->start[0] != '\r' && buf->start[0] != '\n')) {
-            //  The name must be a token: whitespace before the colon is forbidden (RFC 9112 5.1)
+            // The name must be a token: whitespace before the colon is forbidden (RFC 9112 5.1)
             key = getToken(buf, ":");
             if (!httpIsToken(key)) {
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s response header name", label);
@@ -5055,9 +5548,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 value[len - 1] = '\0';
                 len--;
             }
-            /*
-                Reject embedded CR/LF to prevent response splitting.
-             */
+            // Reject embedded CR/LF to prevent response splitting
             if (schr(value, '\r') || schr(value, '\n')) {
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "%s response header contains a control character", label);
                 return 0;
@@ -5066,16 +5557,10 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 httpIsRedactedHeader(key) ? "[redacted]" : value);
 
             if (scaselesscmp(key, "location") == 0) {
-                if (location) {
-                    *location = value;
-                } else {
-                    httpRedirectUri(stream, HTTP_CODE_MOVED_TEMPORARILY, value);
-                }
+                target = value;
 
             } else if (scaselesscmp(key, "status") == 0) {
-                /*
-                    Relay only final statuses because the program may write a body.
-                 */
+                // Relay only final statuses because the program may write a body
                 if ((status = httpParseStatus(value)) < HTTP_CODE_OK) {
                     httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s status: %s", label, value);
                     return 0;
@@ -5090,7 +5575,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 }
 
             } else if (scaselesscmp(key, "transfer-encoding") == 0) {
-                //  A message must not carry both Content-Length and Transfer-Encoding
+                // A message must not carry both Content-Length and Transfer-Encoding
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "%s response declares an unsupported Transfer-Encoding",
                     label);
                 return 0;
@@ -5110,13 +5595,56 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
         }
         buf->start = endHeaders;
     }
+    // Redirect after all headers are parsed so a later Content-Length or Status cannot reframe it
+    if (target) {
+        if (location) {
+            *location = target;
+        } else {
+            httpRedirectUri(stream, HTTP_CODE_MOVED_TEMPORARILY, target);
+        }
+    }
     return 1;
 }
 
 
-/*
-    Parse the status line: "HTTP/1.x CODE [REASON]"
- */
+PUBLIC char *maMakeCgiVarName(cchar *prefix, cchar *key)
+{
+    char *cp, *name;
+
+    name = prefix ? sjoin(prefix, key, NULL) : sclone(key);
+    for (cp = name; *cp; cp++) {
+        if (*cp == '-') {
+            *cp = '_';
+        } else {
+            *cp = (char) toupper((uchar) *cp);
+        }
+    }
+    return name;
+}
+
+
+// CGI uppercases names and maps hyphens to underscores: distinct parameters must stay distinct
+PUBLIC bool maCheckCgiParamNames(HttpStream *stream, MprJson *params, cchar *prefix)
+{
+    MprHash *names;
+    MprJson *param;
+    cchar   *name;
+    int     i;
+
+    names = mprCreateHash(0, MPR_HASH_STABLE);
+    for (ITERATE_JSON(params, param, i)) {
+        name = maMakeCgiVarName(prefix, param->name);
+        if (mprLookupKeyEntry(names, name)) {
+            httpError(stream, HTTP_CODE_BAD_REQUEST, "Request parameters share the CGI variable name %s", name);
+            return 0;
+        }
+        mprAddKey(names, name, name);
+    }
+    return 1;
+}
+
+
+// Parse the status line: "HTTP/1.x CODE [REASON]"
 static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
 {
     char    *protocol, *status;
@@ -5131,7 +5659,7 @@ static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
         httpError(stream, HTTP_CODE_BAD_GATEWAY, "Unsupported %s protocol", label);
         return 0;
     }
-    //  The rest of the line is the status code and optional reason phrase, as in a Status header
+    // The rest is the status code and optional reason phrase, as in a Status header
     status = strim(getToken(buf, "\n"), "\r", MPR_TRIM_END);
     if ((code = httpParseStatus(status)) < HTTP_CODE_OK) {
         httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s status: %s", label, status);
@@ -5142,9 +5670,7 @@ static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
 }
 
 
-/*
-    Test if output begins with a header field: a token name then a colon on the first line
- */
+// Test if output begins with a header field: a token name then a colon on the first line
 static bool startsWithHeader(cchar *start, cchar *end)
 {
     cchar *colon;
@@ -5156,9 +5682,7 @@ static bool startsWithHeader(cchar *start, cchar *end)
 }
 
 
-/*
-    Advance past the delimiter. Return an empty string if it is absent.
- */
+// Advance past the delimiter. Return an empty string if it is absent.
 static char *getToken(MprBuf *buf, cchar *delim)
 {
     char  *token, *nextToken;
@@ -5304,11 +5828,9 @@ PUBLIC int httpEspInit(Http *http, MprModule *module)
         FastConnect 127.0.0.1:9991 launch="/usr/local/bin/php-cgi" min=1 max=2 count=500 timeout=5mins multiplex=1
     </Route>
 
-    The interpreter can also come from "Action application/x-php /usr/local/bin/php-cgi", which
-    buildFastArgs falls back to when there is no launch=. Prefer launch=: routes share one mime table
-    by reference, so an Action is server-wide wherever it is written and would decide how every other
-    route runs PHP as well. An interpreter is started with no arguments: the request that launches it
-    contributes nothing to its command line, and each script reaches it as SCRIPT_FILENAME.
+    The interpreter can also come from "Action application/x-php /usr/local/bin/php-cgi" when there is no launch=.
+    Prefer launch=: an Action is server-wide. An interpreter is started with no arguments and each script reaches it
+    as SCRIPT_FILENAME.
 
     Copyright (c) All Rights Reserved. See copyright notice at the bottom of the file.
  */
@@ -5344,6 +5866,7 @@ PUBLIC int httpEspInit(Http *http, MprModule *module)
     Pseudo types
  */
  #define FAST_COMMS_ERROR      12           //  Communications error
+ #define FAST_APP_CLOSED       13           //  App closed the connection before ending the request
 
 static cchar *fastTypes[FAST_MAX + 1] = {
     "invalid", "begin", "abort", "end", "params", "stdin", "stdout", "stderr",
@@ -5372,6 +5895,7 @@ static cchar *fastTypes[FAST_MAX + 1] = {
 #define FAST_KEEP_CONN        1             //  Flag to app to keep connection open
 
 #define FAST_Q_SIZE           ((FAST_PACKET_SIZE + 65535 + 8) * 2)
+#define FAST_MAX_WAITERS      256           //  Requests that may wait for an app per route, more get a 503
 
 #define FAST_REQUEST_COMPLETE 0             //  End Request response status for request complete
 #define FAST_CANT_MPX_CONN    1             //  Request rejected, FastCGI app cannot multiplex requests
@@ -5388,6 +5912,14 @@ static cchar *fastTypes[FAST_MAX + 1] = {
 
 #ifndef FAST_APP_TIMEOUT
 #define FAST_APP_TIMEOUT      (300 * TPS)   //  Default inactivity time to preserve idle app
+#endif
+
+#ifndef FAST_STOP_GRACE
+#define FAST_STOP_GRACE       (2 * TPS)     //  Time an app has to exit after SIGTERM before it is sent SIGKILL
+#endif
+
+#ifndef FAST_STOP_TIMEOUT
+#define FAST_STOP_TIMEOUT     (10 * TPS)    //  Time at shutdown to wait for SIGKILL to take effect
 #endif
 
 #ifndef FAST_WATCHDOG_TIMEOUT
@@ -5410,8 +5942,9 @@ typedef struct Fast {
     MprTicks waitTimeout;                   //  Time a request waits for an app to become available
     MprList *apps;                          //  List of active apps
     MprList *idleApps;                      //  Idle apps
+    MprList *stopping;                      //  Apps sent SIGTERM and not yet reaped
     MprMutex *mutex;                        //  Multithread sync
-    MprCond *cond;                          //  Condition to wait for available app
+    MprList *waiters;                       //  Requests waiting for an app, oldest first
     MprEvent *timer;                        //  Timer to check for idle apps
     cchar *ip;                              //  Listening IP address
     int port;                               //  Listening port
@@ -5427,6 +5960,7 @@ typedef struct FastApp {
     MprSignal *signal;                      // Mpr signal handler for child death
     bool destroy;                           // Must destroy app
     bool destroyed;                         // App has been destroyed
+    bool terminated;                        // App has been sent SIGTERM
     int inUse;                              // In use counter
     int pid;                                // Process ID of the FastCGI app
     uint64 nextID;                          // Next request ID for this app
@@ -5438,6 +5972,15 @@ typedef struct FastApp {
     bool noexec;                            // The launch program could not be executed
     MprTicks lastActivity;                  // Last I/O activity
 } FastApp;
+
+// Request states. A waiting request holds no worker thread: it is parked on Fast.waiters until an app frees.
+#define FAST_REQ_NEW          0
+#define FAST_REQ_WAITING      1             //  On Fast.waiters, no app
+#define FAST_REQ_WAKING       2             //  Taken off Fast.waiters, a wake event will retry the acquire
+#define FAST_REQ_CONNECTING   3             //  Has an app, no socket yet
+#define FAST_REQ_ACTIVE       4             //  Connected and registered with the app
+#define FAST_REQ_FAILED       5
+#define FAST_REQ_CLOSED       6
 
 /*
     Per FastCGI request instance. This is separate from the FastApp properties because the
@@ -5457,6 +6000,18 @@ typedef struct FastRequest {
     bool ended;
     bool parsedHeaders;                     // Parsed the FastCGI app header response
     bool retried;                           // Sent again after its first app exited without answering
+    bool hold;                              // Body of undeclared length is held until received
+    bool deferred;                          // Open returned before the app connection was ready
+    bool reconnected;                       // Tried another app after the first exited before connecting
+    bool earlySuspended;                    // Read queue suspended while early packets are held
+    int state;
+    int backoff;                            // Delay in msec before the next connect attempt to a starting app
+    MprTicks connectDeadline;               // When to stop trying to connect to a starting app
+    MprEvent *timer;                        // Deadline for the wait for an app
+    MprEvent *event;                        // Pending wake or connect retry event
+    MprList *early;                         // Client body packets received before the app connection was ready
+    MprOff earlyBytes;
+    HttpQueue *readq;                       // Incoming queue that received early packets
     HttpPacket *headers;                    // Response output held until its header block is complete
     bool writeBlocked;                      // Socket is full of write data
     int eventMask;                          // Socket eventMask
@@ -5464,6 +6019,7 @@ typedef struct FastRequest {
     MprOff declaredLength;                  // Content-Length declared by the app, or negative if none
     MprOff bodyBytes;                       // Body bytes forwarded from the app to the client
     MprList *heldBody;                      // Body of undeclared length held until received, so PARAMS can follow
+    MprOff heldBytes;                       // Bytes in heldBody
     MprIOVec iovec[ME_MAX_IOVEC];           // Write vector to the app, apart from the client connection's vector
     int ioIndex;                            // Next index into iovec
     MprOff ioCount;                         // Bytes in iovec
@@ -5482,15 +6038,24 @@ static void adjustFastVec(FastRequest *req, ssize written);
 static void checkFastLength(FastRequest *req);
 static Fast *allocFast(void);
 static void fastTerminator(int state, int exitStrategy, int status);
-static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket *socket);
+static FastRequest *allocFastRequest(Fast *fast, HttpStream *stream);
+static FastApp *acquireFastApp(Fast *fast, HttpStream *stream);
+static void attachFastRequest(FastRequest *req, MprSocket *socket);
 static FastApp *allocFastApp(Fast *fast, HttpStream *stream);
 static void closeAppSockets(FastApp *app);
 static cchar *buildFastArgs(FastApp *app, HttpStream *stream, int *argcp, cchar ***argvp);
 static MprOff buildFastVec(HttpQueue *q);
 static void fastCloseRequest(HttpQueue *q);
-static FastRequest *connectFastRequest(HttpQueue *q, Fast *fast);
+static int connectFastRequest(FastRequest *req);
+static FastRequest *createFastRequest(Fast *fast, HttpStream *stream, HttpQueue *q);
+static void fastConnectRetry(FastRequest *req, MprEvent *event);
+static void fastWaitTimeout(FastRequest *req, MprEvent *event);
+static void fastWakeRequest(FastRequest *req, MprEvent *event);
+static bool parkFastRequest(FastRequest *req);
+static void startFastRequest(FastRequest *req);
+static void wakeFastWaiter(Fast *fast);
 static void fastMaintenance(Fast *fast);
-static MprSocket *getFastSocket(FastApp *app);
+static MprSocket *getFastSocket(FastApp *app, bool *retry);
 static void copyFastInner(HttpPacket *packet, cchar *key, cchar *value, cchar *prefix);
 static void copyFastParams(HttpPacket *packet, MprJson *params, cchar *prefix);
 static void copyFastVars(HttpPacket *packet, MprHash *vars, cchar *prefix);
@@ -5504,18 +6069,20 @@ static void fastConnectorIncomingService(HttpQueue *q);
 static void fastConnectorOutgoingService(HttpQueue *q);
 static void fastHandlerReapResponse(FastRequest *req);
 static void fastHandlerCommsResponse(FastRequest *req);
+static void fastHandlerClosedResponse(FastRequest *req);
 static void fastHandlerLost(FastRequest *req, int type);
 static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet);
 static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet);
 static void freeFastPackets(HttpQueue *q, ssize bytes);
 static Fast *getFast(HttpRoute *route);
-static FastApp *getFastApp(Fast *fast, HttpStream *stream);
 static void releaseFastApp(Fast *fast, FastApp *app);
 static int getListenPort(MprSocket *socket);
 static void fastOutgoingService(HttpQueue *q);
 static void idleSocketIO(MprSocket *sp, MprEvent *event);
 static bool isIdleSocketAlive(MprSocket *sp);
 static void killFastApp(FastApp *app);
+static void killStuckFastApp(FastApp *app, MprEvent *event);
+static void waitForFastApps(Fast *fast);
 static void manageFast(Fast *fast, int flags);
 static void manageFastApp(FastApp *app, int flags);
 static void manageFastRequest(FastRequest *fastConnector, int flags);
@@ -5606,6 +6173,46 @@ static void fastTerminator(int state, int exitStrategy, int status)
             killFastApp(app);
         }
         unlock(fast);
+        waitForFastApps(fast);
+    }
+}
+
+
+/*
+    Wait for apps sent SIGTERM to be reaped, sending SIGKILL to those that ignore it. Reap directly as
+    SIGCHLD may not run.
+ */
+static void waitForFastApps(Fast *fast)
+{
+    FastApp  *app;
+    MprTicks mark;
+    int      i, killed;
+
+    mark = mprGetTicks();
+    killed = 0;
+    for (;;) {
+        lock(fast);
+        for (i = mprGetListLength(fast->stopping) - 1; i >= 0; i--) {
+            if ((app = mprGetItem(fast->stopping, i)) != 0) {
+                reapSignalHandler(app, app->signal);
+            }
+        }
+        if (mprGetListLength(fast->stopping) == 0) {
+            unlock(fast);
+            break;
+        }
+        if (!killed && mprGetElapsedTicks(mark) >= FAST_STOP_GRACE) {
+            for (ITERATE_ITEMS(fast->stopping, app, i)) {
+                killStuckFastApp(app, NULL);
+            }
+            killed = 1;
+        }
+        unlock(fast);
+        if (mprGetElapsedTicks(mark) >= FAST_STOP_GRACE + FAST_STOP_TIMEOUT) {
+            mprLog("fast error", 0, "Cannot stop FastCGI apps");
+            break;
+        }
+        mprSleep(1);
     }
 }
 
@@ -5616,6 +6223,8 @@ static void fastTerminator(int state, int exitStrategy, int status)
 static int fastOpenRequest(HttpQueue *q)
 {
     HttpStream  *stream;
+    HttpRx      *rx;
+    HttpLimits  *limits;
     Fast        *fast;
     FastRequest *req;
     bool        hold;
@@ -5624,95 +6233,285 @@ static int fastOpenRequest(HttpQueue *q)
 
     httpTrimExtraPath(stream);
     httpMapFile(stream);
+    // A refused or unmapped document must not reach the app
+    if (stream->error || stream->tx->filename == 0) {
+        return MPR_ERR_CANT_OPEN;
+    }
 
     /*
-        Receive undeclared-length bodies fully before creating PARAMS so CONTENT_LENGTH has the decoded size.
+        Buffer unknown lengths and rewritten uploads so PARAMS describes the forwarded body, and small uploads so slow
+        clients do not occupy an app.
      */
-    hold = stream->rx->length < 0 && !stream->rx->eof;
+    rx = stream->rx;
+    limits = stream->limits;
+    hold = !rx->eof && (rx->length < 0 || rx->upload ||
+        (limits->rxFormSize != HTTP_UNLIMITED && rx->length <= limits->rxFormSize));
     if (!hold) {
         httpCreateCGIParams(stream);
     }
 
-    /*
-        Get a Fast instance for this route. First time, this will allocate a new Fast instance. Second and
-        subsequent times, will reuse the existing instance.
-     */
-    fast = getFast(stream->rx->route);
-
-    if ((req = connectFastRequest(q, fast)) == 0) {
-        return MPR_ERR_CANT_CONNECT;
-    }
-    prepFastRequestStart(q);
+    // Get or create the Fast instance for this route
+    fast = getFast(rx->route);
+    req = createFastRequest(fast, stream, q);
+    req->hold = hold;
     if (hold) {
-        req->heldBody = mprCreateList(0, 0);
-    } else {
-        prepFastRequestParams(q);
+        return 0;
     }
-    httpServiceQueue(req->connWriteq);
-    enableFastConnector(req);
-    return 0;
+    return connectFastRequest(req);
 }
 
 
 /*
     Acquire an app and dedicated socket, launching or waiting within limits, and register a request on it. The exit
-    check and registration share the lock with the reap handler, so a later exit always notifies the request. An app
-    that exited first is retired and another tried once. Failures release the app because the pipeline closes only
-    successful opens.
+    check and registration share the lock with the reap handler, so a later exit notifies the request. An app that
+    exited first is retired and another tried once. Failures release the app.
  */
-static FastRequest *connectFastRequest(HttpQueue *q, Fast *fast)
+static int connectFastRequest(FastRequest *req)
 {
-    HttpStream  *stream;
-    MprSocket   *socket;
-    FastApp     *app;
-    FastRequest *req;
-    bool        exited, noexec;
-    int         retry;
+    Fast       *fast;
+    FastApp    *app;
+    HttpStream *stream;
+    MprSocket  *socket;
+    bool       exited, noexec, retry;
+    int        close;
 
-    stream = q->stream;
-    for (retry = 0; ; retry++) {
-        if ((app = getFastApp(fast, stream)) == 0) {
-            httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot allocate FastCGI app for route %s",
-                      stream->rx->route->pattern);
-            return 0;
+    fast = req->fast;
+    stream = req->stream;
+    for (;;) {
+        lock(fast);
+        if (req->state == FAST_REQ_CLOSED || stream->error) {
+            if (req->state == FAST_REQ_WAKING) {
+                wakeFastWaiter(fast);
+            }
+            if (req->state != FAST_REQ_CLOSED) {
+                req->state = FAST_REQ_FAILED;
+            }
+            unlock(fast);
+            return MPR_ERR_CANT_CONNECT;
         }
-        socket = getFastSocket(app);
+        if (!req->app) {
+            if ((app = acquireFastApp(fast, stream)) == 0) {
+                if (!stream->error && parkFastRequest(req)) {
+                    unlock(fast);
+                    return 0;
+                }
+                req->state = FAST_REQ_FAILED;
+                unlock(fast);
+                if (!stream->error) {
+                    httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Too many requests waiting for a FastCGI app");
+                }
+                return MPR_ERR_CANT_CONNECT;
+            }
+            req->app = app;
+            req->state = FAST_REQ_CONNECTING;
+            req->backoff = 1;
+            req->connectDeadline = mprGetTicks() + FAST_CONNECT_TIMEOUT;
+            mprRemoveEvent(req->timer);
+            req->timer = 0;
+        }
+        app = req->app;
+        unlock(fast);
+
+        socket = getFastSocket(app, &retry);
+
         lock(fast);
         noexec = app->noexec;
         exited = app->destroyed || app->exitStatus >= 0;
         if (socket && !exited) {
-            req = allocFastRequest(app, stream, socket);
-            req->handlerq = q;
-            mprAddItem(app->requests, req);
-            q->queueData = q->pair->queueData = req;
+            attachFastRequest(req, socket);
             unlock(fast);
-            return req;
+            startFastRequest(req);
+            return 0;
+        }
+        if (!socket && retry && !exited && mprGetTicks() < req->connectDeadline) {
+            // A launched app is still starting: retry from a timer rather than sleeping on this worker
+            req->deferred = 1;
+            req->event = mprCreateEvent(stream->dispatcher, "fast-connect", req->backoff, fastConnectRetry, req, 0);
+            req->backoff = min(req->backoff * 2, 2000);
+            unlock(fast);
+            return 0;
         }
         if (exited) {
             app->destroy = 1;
         }
         mprCloseSocket(socket, 1);
         releaseFastApp(fast, app);
-        unlock(fast);
-
-        if (retry || noexec || !exited) {
+        req->app = 0;
+        if (req->reconnected || noexec || !exited) {
+            req->state = FAST_REQ_FAILED;
+            unlock(fast);
+            // A deferred request has unread input that nothing else will consume, so close the connection
+            close = req->deferred ? HTTP_CLOSE : 0;
             if (noexec) {
-                httpError(stream, HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
+                httpError(stream, close | HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
             } else if (exited) {
-                httpError(stream, HTTP_CODE_BAD_GATEWAY, "FastCGI app exited before serving the request");
+                httpError(stream, close | HTTP_CODE_BAD_GATEWAY, "FastCGI app exited before serving the request");
             } else {
-                httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot connect to fast app: %d", errno);
+                mprLog("fast error", 0, "Cannot connect to FastCGI at %s port %d", app->ip, app->port);
+                httpError(stream, close | HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot connect to fast app: %d", errno);
             }
-            return 0;
+            return MPR_ERR_CANT_CONNECT;
+        }
+        req->reconnected = 1;
+        unlock(fast);
+    }
+}
+
+
+// Register the request with its app once the socket is connected. Called with lock(fast).
+static void attachFastRequest(FastRequest *req, MprSocket *socket)
+{
+    FastApp *app;
+
+    app = req->app;
+    req->socket = socket;
+    if (app->nextID >= MAXINT64) {
+        app->nextID = 1;
+    }
+    req->id = app->nextID++ % FAST_MAX_ID;
+    if (req->id == 0) {
+        req->id = app->nextID++ % FAST_MAX_ID;
+    }
+    assert(req->id);
+    req->state = FAST_REQ_ACTIVE;
+    mprAddItem(app->requests, req);
+}
+
+
+// Send the request to the app, then feed it the body that arrived while the request waited.
+static void startFastRequest(FastRequest *req)
+{
+    HttpQueue  *q;
+    HttpPacket *packet;
+    MprList    *early;
+    int        next;
+
+    q = req->handlerq;
+    prepFastRequestStart(q);
+    if (req->retried) {
+        prepFastRequestParams(q);
+        putFastRecords(q, FAST_STDIN, 0);
+    } else if (req->hold) {
+        req->heldBody = mprCreateList(0, 0);
+    } else {
+        prepFastRequestParams(q);
+    }
+    httpServiceQueue(req->connWriteq);
+    enableFastConnector(req);
+
+    if ((early = req->early) != 0) {
+        req->early = 0;
+        if (req->earlySuspended) {
+            req->earlySuspended = 0;
+            httpResumeQueue(req->readq, 0);
+        }
+        for (ITERATE_ITEMS(early, packet, next)) {
+            fastIncomingRequestPacket(req->readq, packet);
         }
     }
 }
 
 
+// Caller holds lock(fast). A woken request that loses its slot returns to the front with its original deadline.
+static bool parkFastRequest(FastRequest *req)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    req->deferred = 1;
+    if (req->state == FAST_REQ_WAKING) {
+        mprInsertItemAtPos(fast->waiters, 0, req);
+    } else {
+        if (mprGetListLength(fast->waiters) >= FAST_MAX_WAITERS) {
+            return 0;
+        }
+        mprAddItem(fast->waiters, req);
+        req->timer = mprCreateEvent(req->stream->dispatcher, "fast-wait", fast->waitTimeout, fastWaitTimeout, req, 0);
+    }
+    req->state = FAST_REQ_WAITING;
+    return 1;
+}
+
+
+// Caller holds lock(fast). Wake the oldest waiter on its own dispatcher so a launch uses its request data.
+static void wakeFastWaiter(Fast *fast)
+{
+    FastRequest *req;
+
+    if ((req = mprGetFirstItem(fast->waiters)) != 0) {
+        mprRemoveItemAtPos(fast->waiters, 0);
+        req->state = FAST_REQ_WAKING;
+        req->event = mprCreateEvent(req->stream->dispatcher, "fast-wake", 0, fastWakeRequest, req, 0);
+    }
+}
+
+
+static void fastWakeRequest(FastRequest *req, MprEvent *event)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    lock(fast);
+    if (req->state != FAST_REQ_WAKING) {
+        unlock(fast);
+        return;
+    }
+    req->event = 0;
+    unlock(fast);
+    connectFastRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void fastConnectRetry(FastRequest *req, MprEvent *event)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    lock(fast);
+    if (req->state != FAST_REQ_CONNECTING) {
+        unlock(fast);
+        return;
+    }
+    req->event = 0;
+    unlock(fast);
+    connectFastRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void fastWaitTimeout(FastRequest *req, MprEvent *event)
+{
+    Fast       *fast;
+    HttpStream *stream;
+
+    fast = req->fast;
+    stream = req->stream;
+    lock(fast);
+    if (req->state != FAST_REQ_WAITING && req->state != FAST_REQ_WAKING) {
+        unlock(fast);
+        return;
+    }
+    mprRemoveItem(fast->waiters, req);
+    mprRemoveEvent(req->event);
+    if (req->state == FAST_REQ_WAKING) {
+        //  Pass the free app on to the next request
+        wakeFastWaiter(fast);
+    }
+    req->event = 0;
+    req->timer = 0;
+    req->state = FAST_REQ_FAILED;
+    unlock(fast);
+    mprLog("fast", 0, "Cannot acquire available fastCGI app for %s, running %d", stream->rx->route->pattern,
+           mprGetListLength(fast->apps));
+    httpError(stream, HTTP_CLOSE | HTTP_CODE_SERVICE_UNAVAILABLE, "Timed out waiting for a FastCGI app for route %s",
+              stream->rx->route->pattern);
+    httpServiceNetQueues(stream->net, 0);
+}
+
 /*
-    Send a request again on a new app when its app exited or dropped the connection without answering, as an app
-    does when it exits after its last request (php-cgi at PHP_FCGI_MAX_REQUESTS) while this request was queued on
-    it. Only once, and only for a safe method with no body: the app may have acted on a request it did not answer.
+    Send a request again on a new app when its app exited or dropped the connection without answering (php-cgi at
+    PHP_FCGI_MAX_REQUESTS). Only once, and only for a safe method with no body: the app may have acted on the request.
  */
 static bool retryFastRequest(FastRequest *req)
 {
@@ -5741,17 +6540,11 @@ static bool retryFastRequest(FastRequest *req)
     app->destroy = 1;
     releaseFastApp(fast, app);
     unlock(fast);
-    q->queueData = q->pair->queueData = 0;
 
-    if ((req = connectFastRequest(q, fast)) == 0) {
-        return 1;
-    }
+    // The new request reports its own failure
+    req = createFastRequest(fast, stream, q);
     req->retried = 1;
-    prepFastRequestStart(q);
-    prepFastRequestParams(q);
-    putFastRecords(q, FAST_STDIN, 0);
-    httpServiceQueue(req->connWriteq);
-    enableFastConnector(req);
+    connectFastRequest(req);
     return 1;
 }
 
@@ -5767,13 +6560,25 @@ static void fastCloseRequest(HttpQueue *q)
     FastApp     *app;
 
     if ((req = q->queueData) == 0) {
-        //  A retry that could not reconnect has already released the app
         return;
     }
     fast = req->fast;
     app = req->app;
 
     lock(fast);
+    if (req->state == FAST_REQ_WAITING) {
+        mprRemoveItem(fast->waiters, req);
+    } else if (req->state == FAST_REQ_WAKING) {
+        wakeFastWaiter(fast);
+    }
+    req->state = FAST_REQ_CLOSED;
+    mprRemoveEvent(req->timer);
+    mprRemoveEvent(req->event);
+    req->timer = req->event = 0;
+    if (!app) {
+        unlock(fast);
+        return;
+    }
 
     if (req->socket) {
         // Reuse sockets only after request completion to prevent replies reaching another request.
@@ -5786,6 +6591,8 @@ static void fastCloseRequest(HttpQueue *q)
                 mprAddSocketHandler(req->socket, MPR_READABLE, NULL, idleSocketIO, req->socket, 0);
             }
         }
+        // The request may still be inside its own service routines, which must not reach a pooled socket
+        req->socket = 0;
     }
     mprRemoveItem(app->requests, req);
     releaseFastApp(fast, app);
@@ -5793,9 +6600,7 @@ static void fastCloseRequest(HttpQueue *q)
 }
 
 
-/*
-    Called with lock(fast). On the last release, retire dead apps or return reusable apps to the idle list.
- */
+// Called with lock(fast). On the last release, retire dead apps or return reusable apps to the idle list.
 static void releaseFastApp(Fast *fast, FastApp *app)
 {
     cchar *msg;
@@ -5824,8 +6629,8 @@ static void releaseFastApp(Fast *fast, FastApp *app)
                 "msg:%s, pid:%d, idle:%d, active:%d, destroy:%d, nextId:%lld",
                 msg, app->pid, mprGetListLength(fast->idleApps), mprGetListLength(fast->apps),
                 app->destroy, app->nextID);
-        mprSignalCond(fast->cond);
     }
+    wakeFastWaiter(fast);
 }
 
 
@@ -5837,8 +6642,9 @@ static Fast *allocFast(void)
     fast->magic = FAST_MAGIC;
     fast->apps = mprCreateList(0, 0);
     fast->idleApps = mprCreateList(0, 0);
+    fast->stopping = mprCreateList(0, 0);
     fast->mutex = mprCreateLock();
-    fast->cond = mprCreateCond();
+    fast->waiters = mprCreateList(0, 0);
     fast->multiplex = FAST_MAX_MULTIPLEX;
     fast->maxRequests = FAST_MAX_REQUESTS;
     fast->minApps = FAST_MIN_APPS;
@@ -5858,13 +6664,14 @@ static Fast *allocFast(void)
 static void manageFast(Fast *fast, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
-        mprMark(fast->cond);
+        mprMark(fast->waiters);
         mprMark(fast->endpoint);
         mprMark(fast->idleApps);
         mprMark(fast->ip);
         mprMark(fast->launch);
         mprMark(fast->mutex);
         mprMark(fast->apps);
+        mprMark(fast->stopping);
         mprMark(fast->timer);
     }
 }
@@ -5926,7 +6733,7 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
     HttpStream  *stream;
     FastRequest *req;
     HttpPacket  *held;
-    int         next;
+    int         next, type;
 
     assert(q);
     assert(packet);
@@ -5935,17 +6742,73 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
     if ((req = q->queueData) == 0) {
         return;
     }
+    if (req->state != FAST_REQ_ACTIVE) {
+        // startFastRequest forwards queued packets once the app connects
+        if (req->state == FAST_REQ_FAILED || req->state == FAST_REQ_CLOSED) {
+            return;
+        }
+        if (!req->early) {
+            req->early = mprCreateList(0, 0);
+        }
+        req->readq = q;
+        req->earlyBytes += httpGetPacketLength(packet);
+        if (req->hold && req->state == FAST_REQ_NEW) {
+            // The held body has no flow control. Apply the form limit until the entire body arrives
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->earlyBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                mprClearList(req->early);
+                return;
+            }
+            mprAddItem(req->early, packet);
+            if (packet->flags & HTTP_PACKET_END) {
+                if (stream->error || connectFastRequest(req) < 0) {
+                    mprClearList(req->early);
+                    httpFinalizeInput(stream);
+                }
+            }
+            return;
+        }
+        mprAddItem(req->early, packet);
+        if (req->earlyBytes >= FAST_Q_SIZE && !req->earlySuspended) {
+            req->earlySuspended = 1;
+            httpSuspendQueue(q);
+        }
+        return;
+    }
+    type = FAST_STDIN;
     if (packet->flags & HTTP_PACKET_END) {
         /* End of input */
         httpFinalizeInput(stream);
-        if (stream->rx->remainingContent > 0) {
+        //  HTTP/2 bodies have no declared length to fall short of
+        if (stream->rx->remainingContent > 0 && stream->net->protocol < 2) {
             httpError(stream, HTTP_CODE_BAD_REQUEST, "Client supplied insufficient body data");
-            packet = createFastPacket(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
+            type = FAST_ABORT_REQUEST;
+            packet = httpCreateDataPacket(0);
         }
     }
     if (req->heldBody) {
         if (!(packet->flags & HTTP_PACKET_END)) {
-            mprAddItem(req->heldBody, packet);
+            // The held body has no flow control, so it is bounded. Larger bodies must declare a length
+            req->heldBytes += httpGetPacketLength(packet);
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->heldBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                mprClearList(req->heldBody);
+            } else {
+                mprAddItem(req->heldBody, packet);
+            }
+            return;
+        }
+        if (stream->error) {
+            req->heldBody = 0;
+            putFastRecords(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
             return;
         }
         httpCreateCGIParams(stream);
@@ -5955,12 +6818,11 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
         }
         req->heldBody = 0;
     }
-    putFastRecords(q, FAST_STDIN, packet);
+    putFastRecords(q, type, packet);
 
     /*
-        Body packets are sent to this routine directly, so stream->readq->count never increments and the generic
-        room test upstream always finds space no matter how far behind the FastCGI app is. Suspend the read queue
-        while the app is behind; fastConnectorOutgoingService resumes it as the connection drains.
+        Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while the
+        app is behind; fastConnectorOutgoingService resumes it as the connection drains.
      */
     if (req->socket && req->connWriteq->count >= req->connWriteq->max) {
         httpSuspendQueue(q);
@@ -6000,9 +6862,13 @@ static void fastHandlerCommsResponse(FastRequest *req)
 }
 
 
-/*
-    Report an app lost before completing a request. Runs on the request's dispatcher, without the fast lock.
- */
+static void fastHandlerClosedResponse(FastRequest *req)
+{
+    fastHandlerLost(req, FAST_APP_CLOSED);
+}
+
+
+// Report an app lost before completing a request. Runs on the request's dispatcher, without the fast lock.
 static void fastHandlerLost(FastRequest *req, int type)
 {
     Fast    *fast;
@@ -6014,7 +6880,7 @@ static void fastHandlerLost(FastRequest *req, int type)
     registered = mprLookupItem(req->app->requests, req) >= 0;
     unlock(fast);
     if (!registered) {
-        //  Closed before this event ran (on the same dispatcher), so the stream may now serve another request
+        // Closed before this event ran, so the stream may now serve another request
         return;
     }
     net = req->stream->net;
@@ -6031,7 +6897,8 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
     HttpStream *stream;
     HttpRx     *rx;
     MprBuf     *buf;
-    int        status, protoStatus;
+    uint       appStatus;
+    int        i, protoStatus;
 
     stream = req->stream;
 
@@ -6039,16 +6906,17 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
         /* Request already complete and stream has been recycled (prepared for next request) */
         return;
     }
-    if ((type == FAST_COMMS_ERROR || type == FAST_REAP) && retryFastRequest(req)) {
+    if ((type == FAST_COMMS_ERROR || type == FAST_REAP || type == FAST_APP_CLOSED) && retryFastRequest(req)) {
         return;
     }
     if (type == FAST_COMMS_ERROR) {
         httpError(stream, HTTP_ABORT | HTTP_CODE_COMMS_ERROR, "FastRequest: comms error");
 
+    } else if (type == FAST_APP_CLOSED) {
+        httpError(stream, HTTP_CODE_BAD_GATEWAY, "FastCGI app closed the connection before ending the request");
+
     } else if (type == FAST_REAP) {
-        /*
-            The app died before answering
-         */
+        // The app died before answering
         if (req->app && req->app->noexec) {
             httpError(stream, HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
         } else {
@@ -6063,13 +6931,14 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
         buf = packet->content;
         rx = stream->rx;
 
-        status = mprGetCharFromBuf(buf) << 24 | mprGetCharFromBuf(buf) << 16 |
-                 mprGetCharFromBuf(buf) << 8  | mprGetCharFromBuf(buf);
+        for (appStatus = 0, i = 0; i < 4; i++) {
+            appStatus = (appStatus << 8) | ((uint) mprGetCharFromBuf(buf) & 0xFF);
+        }
         protoStatus = mprGetCharFromBuf(buf);
         mprAdjustBufStart(buf, 3);
 
         if (protoStatus == FAST_REQUEST_COMPLETE) {
-            httpLogStream(stream, "rx.fast", "context", "msg:Request complete, id:%d, status:%d", req->id, status);
+            httpLogStream(stream, "rx.fast", "context", "msg:Request complete, id:%d, status:%u", req->id, appStatus);
             req->ended = 1;
 
         } else if (protoStatus == FAST_CANT_MPX_CONN) {
@@ -6099,13 +6968,13 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
 
     } else if (type == FAST_STDOUT && packet) {
         if (!req->parsedHeaders) {
-            //  The header block may span records, so hold the output until it is complete
+            // The header block may span records, so hold the output until it is complete
             if (req->headers) {
                 httpJoinPacket(req->headers, packet);
                 packet = req->headers;
             }
             if (!maParseCgiResponse(stream, packet->content, "FastCGI", 0, NULL, &req->declaredLength)) {
-                req->headers = stream->error ? 0 : packet;
+                req->headers = (stream->error || stream->tx->finalizedOutput) ? 0 : packet;
                 return;
             }
             req->headers = 0;
@@ -6136,9 +7005,8 @@ static void forwardFastBody(FastRequest *req, HttpPacket *packet)
 
 
 /*
-    Reconcile the Content-Length the FastCGI app declared against the body bytes it actually produced.
-    The declared value frames the response and disables chunking, so a disagreement puts bytes on the
-    wire that do not match the response's own framing statement.
+    Reconcile the declared Content-Length against the body bytes produced. The declared value frames the response, so a
+    disagreement would put bytes on the wire that do not match it.
  */
 static void checkFastLength(FastRequest *req)
 {
@@ -6207,74 +7075,44 @@ static void manageFastApp(FastApp *app, int flags)
 }
 
 
-static FastApp *getFastApp(Fast *fast, HttpStream *stream)
+static FastApp *acquireFastApp(Fast *fast, HttpStream *stream)
 {
-    FastApp  *app;
-    MprTicks timeout;
-    int      next;
-
-    timeout = mprGetTicks() + fast->waitTimeout;
-    app = NULL;
-    lock(fast);
+    FastApp *app;
+    int     next;
 
     /*
-        Locate a FastApp to serve the request. Use an idle app first. If none available, start a new app
-        if under the limits. Otherwise, wait for one to become available.
+        Locate a FastApp to serve the request. Use an idle app first, else start a new app if under the limits, else use
+        an app with spare multiplex capacity. Returns null if none is available or starting failed (stream has
+        an error).
      */
-    while (!app && mprGetTicks() < timeout) {
-        for (ITERATE_ITEMS(fast->idleApps, app, next)) {
-            if (app->destroy || app->destroyed) {
-                continue;
-            }
-            mprRemoveItemAtPos(fast->idleApps, next - 1);
-            mprAddItem(fast->apps, app);
-            break;
+    for (ITERATE_ITEMS(fast->idleApps, app, next)) {
+        if (app->destroy || app->destroyed) {
+            continue;
         }
-        if (!app) {
-            if (mprGetListLength(fast->apps) < fast->maxApps) {
-                if ((app = startFastApp(fast, stream)) != 0) {
-                    mprAddItem(fast->apps, app);
-                }
-                break;
-
-            } else {
-                /*
-                    Count selections (inUse), not registered requests: a request registers only after its socket
-                    connects, outside the lock, so an app selected but not yet connected would look free.
-                 */
-                for (ITERATE_ITEMS(fast->apps, app, next)) {
-                    if (!app->destroy && !app->destroyed && app->inUse < fast->multiplex) {
-                        break;
-                    }
-                }
-                if (app) {
+        mprRemoveItemAtPos(fast->idleApps, next - 1);
+        mprAddItem(fast->apps, app);
+        break;
+    }
+    if (!app) {
+        if (mprGetListLength(fast->apps) < fast->maxApps) {
+            if ((app = startFastApp(fast, stream)) != 0) {
+                mprAddItem(fast->apps, app);
+            }
+        } else {
+            // Reserve the app during selection as connection and registration happen after unlocking
+            for (ITERATE_ITEMS(fast->apps, app, next)) {
+                if (!app->destroy && !app->destroyed && app->inUse < fast->multiplex) {
                     break;
                 }
-                unlock(fast);
-                mprYield(MPR_YIELD_STICKY);
-
-                mprWaitForCond(fast->cond, TPS);
-
-                mprResetYield();
-                lock(fast);
-                mprLog("fast", 0, "Waiting for fastCGI app to become available, running %d", mprGetListLength(
-                           fast->apps));
-#if ME_DEBUG
-                fastInfo(NULL, NULL);
-#endif
             }
         }
     }
     if (app) {
         app->lastActive = mprGetTicks();
         app->inUse++;
-    } else {
-        mprLog("fast", 0, "Cannot acquire available fastCGI app, running %d", mprGetListLength(fast->apps));
     }
-    unlock(fast);
     return app;
 }
-
 
 /*
     Start a new FastCGI app process. Called with lock(fast)
@@ -6321,7 +7159,7 @@ static FastApp *startFastApp(Fast *fast, HttpStream *stream)
          */
         app->pid = maLaunchProgram(command, argv, NULL, listen->fd, FAST_DEBUG, &execErrno);
 
-        //  Close without a shutdown as this is duped for the child
+        // Close without a shutdown as this is duped for the child
         close(listen->fd);
         listen->fd = -1;
 
@@ -6371,17 +7209,13 @@ static cchar *buildFastArgs(FastApp *app, HttpStream *stream, int *argcp, cchar 
         actionProgram = argv[0];
 
     } else if (tx->ext) {
-        /*
-            Action is keyed by MIME type, so the extension must be resolved to one first. See the
-            same call in cgiHandler.c: mprGetMimeProgram matches on the type, so an extension passed
-            here matches nothing and no interpreter is ever selected.
-         */
+        // Action is keyed by MIME type, so resolve the extension to one first
         mimeType = mprLookupMime(rx->route->mimeTypes, tx->ext);
         actionProgram = mprGetMimeProgram(rx->route->mimeTypes, mimeType);
     }
     /*
-        Launch with no request-derived arguments: the app is reused across requests.
-        Pass request data through FCGI_PARAMS; non-option arguments may change the listening endpoint.
+        Launch with no request-derived arguments: the app is reused across requests and arguments may change the
+        listening endpoint. Request data goes through FCGI_PARAMS.
      */
     argv = mprAlloc(2 * sizeof(char*));
     argv[0] = sclone(actionProgram ? actionProgram : tx->filename);
@@ -6417,17 +7251,17 @@ static void reapSignalHandler(FastApp *app, MprSignal *sp)
         if (mprLookupItem(app->fast->idleApps, app) >= 0) {
             mprRemoveItem(app->fast->idleApps, app);
         }
+        mprRemoveItem(app->fast->stopping, app);
         app->destroyed = 1;
         app->pid = 0;
         closeAppSockets(app);
 
         /*
-            Notify all requests on their relevant dispatcher
-            Introduce a short delay (1) in the unlikely event that a FastCGI program witout keep alive exits and we
-            get notified before the I/O response is received.
+            Notify all requests on their dispatcher. Delay 10 msec in case a program without keep alive exits before the
+            response is read.
          */
         for (ITERATE_ITEMS(app->requests, req, next)) {
-            mprCreateLocalEvent(req->stream->dispatcher, "fast-reap", 0, fastHandlerReapResponse, req, 10);
+            mprCreateLocalEvent(req->stream->dispatcher, "fast-reap", 10, fastHandlerReapResponse, req, 0);
         }
     }
     unlock(fast);
@@ -6435,17 +7269,31 @@ static void reapSignalHandler(FastApp *app, MprSignal *sp)
 
 
 /*
-    Kill the FastCGI app due to error or maxRequests limit being exceeded
+    Kill the FastCGI app due to error or maxRequests limit being exceeded. An app that ignores SIGTERM is sent SIGKILL
+    after the grace period.
  */
 static void killFastApp(FastApp *app)
 {
     lock(app->fast);
-    if (app->pid) {
+    if (app->pid && !app->terminated) {
         httpLog(app->trace, "fast", "context", "msg:Kill FastCGI process, pid:%d", app->pid);
-        if (app->pid) {
-            kill(app->pid, SIGTERM);
-            app->destroyed = 1;
-        }
+        kill(app->pid, SIGTERM);
+        app->destroyed = 1;
+        app->terminated = 1;
+        mprAddItem(app->fast->stopping, app);
+        mprCreateEvent(NULL, "fast-kill", FAST_STOP_GRACE, killStuckFastApp, app, MPR_EVENT_QUICK);
+    }
+    unlock(app->fast);
+}
+
+
+// The app has not been reaped since it was sent SIGTERM
+static void killStuckFastApp(FastApp *app, MprEvent *event)
+{
+    lock(app->fast);
+    if (app->pid > 0) {
+        httpLog(app->trace, "fast", "error", "msg:FastCGI process ignored SIGTERM, pid:%d", app->pid);
+        kill(app->pid, SIGKILL);
     }
     unlock(app->fast);
 }
@@ -6454,15 +7302,11 @@ static void killFastApp(FastApp *app)
 /*
     Create a socket connection to the FastCGI app. Retry if the FastCGI is not yet ready.
  */
-static MprSocket *getFastSocket(FastApp *app)
+static MprSocket *getFastSocket(FastApp *app, bool *retry)
 {
     MprSocket *socket;
-    MprTicks  timeout;
-    int       backoff, connected;
 
-    connected = 0;
-    backoff = 1;
-
+    *retry = 0;
     while ((socket = mprPopItem(app->sockets)) != 0) {
         mprRemoveSocketHandler(socket);
         if (socket->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED) || !isIdleSocketAlive(socket)) {
@@ -6471,40 +7315,18 @@ static MprSocket *getFastSocket(FastApp *app)
         }
         return socket;
     }
-    timeout = mprGetTicks() + FAST_CONNECT_TIMEOUT;
-    while (!app->destroyed) {
-        httpLog(app->trace, "fast.rx", "request", "FastCGI connect, ip:%s, port:%d", app->ip, app->port);
-        socket = mprCreateSocket();
-        if (mprConnectSocket(socket, app->ip, app->port, MPR_SOCKET_NODELAY) == 0) {
-            connected = 1;
-            break;
-        }
-        /*
-            A launched app that has already been reaped is not going to start listening
-         */
-        if (app->fast->launch && app->exitStatus >= 0) {
-            break;
-        }
-        if (mprGetTicks() >= timeout) {
-            break;
-        }
-        //  WARNING: yields
-        mprSleep(backoff);
-        backoff = backoff * 2;
-        if (backoff > 50) {
-            mprLog("fast", 2, "FastCGI retry connect to %s:%d", app->ip, app->port);
-            if (backoff > 2000) {
-                backoff = 2000;
-            }
-        }
+    if (app->destroyed) {
+        return 0;
     }
-    if (!connected) {
-        mprLog("fast error", 0, "Cannot connect to FastCGI at %s port %d", app->ip, app->port);
-        socket = 0;
+    httpLog(app->trace, "fast.rx", "request", "FastCGI connect, ip:%s, port:%d", app->ip, app->port);
+    socket = mprCreateSocket();
+    if (mprConnectSocket(socket, app->ip, app->port, MPR_SOCKET_NODELAY) == 0) {
+        return socket;
     }
-    return socket;
+    // Wait only for a launched app that is starting. An external app that refuses a connection is down
+    *retry = app->fast->launch && app->exitStatus < 0;
+    return 0;
 }
-
 
 /*
     Add the FastCGI spec packet header to the packet->prefix
@@ -6552,7 +7374,7 @@ static HttpPacket *createFastPacket(HttpQueue *q, int type, HttpPacket *packet)
     *buf = 0;
     mprAdjustBufEnd(packet->prefix, 8);
 
-    httpLog(req->trace, "tx.fast", "packet", "msg:FastCGI tx packet, type:%s, id:%d, lenth:%ld", fastTypes[type],
+    httpLog(req->trace, "tx.fast", "packet", "msg:FastCGI tx packet, type:%s, id:%d, length:%zd", fastTypes[type],
             req->id, len);
     return packet;
 }
@@ -6588,6 +7410,11 @@ static void prepFastRequestParams(HttpQueue *q)
     req = q->queueData;
     stream = q->stream;
     rx = stream->rx;
+
+    if (!maCheckCgiParamNames(stream, rx->params, rx->route->envPrefix)) {
+        putFastRecords(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
+        return;
+    }
 
     packet = httpCreateDataPacket(stream->limits->headerSize);
     packet->data = req;
@@ -6626,26 +7453,15 @@ static void putFastRecords(HttpQueue *q, int type, HttpPacket *packet)
 /*
     Setup the request. Must be called locked.
  */
-static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket *socket)
+static FastRequest *allocFastRequest(Fast *fast, HttpStream *stream)
 {
     FastRequest *req;
 
     req = mprAllocObj(FastRequest, manageFastRequest);
     req->stream = stream;
-    req->socket = socket;
     req->declaredLength = -1;
     req->trace = stream->trace;
-    req->fast = app->fast;
-    req->app = app;
-
-    if (app->nextID >= MAXINT64) {
-        app->nextID = 1;
-    }
-    req->id = app->nextID++ % FAST_MAX_ID;
-    if (req->id == 0) {
-        req->id = app->nextID++ % FAST_MAX_ID;
-    }
-    assert(req->id);
+    req->fast = fast;
 
     req->connReadq = httpCreateQueue(stream->net, stream, HTTP->fastConnector, HTTP_QUEUE_RX, 0);
     req->connWriteq = httpCreateQueue(stream->net, stream, HTTP->fastConnector, HTTP_QUEUE_TX, 0);
@@ -6661,6 +7477,16 @@ static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket
 }
 
 
+static FastRequest *createFastRequest(Fast *fast, HttpStream *stream, HttpQueue *q)
+{
+    FastRequest *req;
+
+    req = allocFastRequest(fast, stream);
+    req->handlerq = q;
+    q->queueData = q->pair->queueData = req;
+    return req;
+}
+
 static void manageFastRequest(FastRequest *req, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
@@ -6674,6 +7500,10 @@ static void manageFastRequest(FastRequest *req, int flags)
         mprMark(req->connWriteq);
         mprMark(req->headers);
         mprMark(req->heldBody);
+        mprMark(req->timer);
+        mprMark(req->event);
+        mprMark(req->early);
+        mprMark(req->readq);
     }
 }
 
@@ -6759,7 +7589,7 @@ static void fastConnectorIncomingService(HttpQueue *q)
         }
         packet->type = type;
 
-        httpLog(req->trace, "rx.fast", "packet", "msg:FastCGI rx packet, type:%s, id:%d, length:%ld, padding %ld",
+        httpLog(req->trace, "rx.fast", "packet", "msg:FastCGI rx packet, type:%s, id:%d, length:%zd, padding %zd",
                 fastTypes[type], requestID, len, padLength);
 
         /*
@@ -6793,9 +7623,11 @@ static void fastConnectorIO(FastRequest *req, MprEvent *event)
     HttpNet    *net;
     HttpPacket *packet;
     ssize      nbytes;
+    bool       closed;
 
     fast = req->fast;
     net = req->stream->net;
+    closed = 0;
 
     if (req->eof) {
         // Network connection to client has been destroyed
@@ -6816,8 +7648,16 @@ static void fastConnectorIO(FastRequest *req, MprEvent *event)
                 httpJoinPacketForService(req->connReadq, packet, 0);
                 httpServiceQueue(req->connReadq);
             }
+            // Closed without ending the request: the app crashed or dropped the connection
+            if (req->eof && !req->ended) {
+                req->app->destroy = 1;
+                closed = 1;
+            }
         }
         unlock(fast);
+    }
+    if (closed) {
+        mprCreateLocalEvent(req->stream->dispatcher, "fast-closed", 0, fastHandlerClosedResponse, req, 0);
     }
     req->app->lastActivity = net->http->now;
 
@@ -6838,9 +7678,7 @@ static void idleSocketIO(MprSocket *sp, MprEvent *event)
 }
 
 
-/*
-    An idle connection has nothing to read. Readable means the app closed it or exited before its event ran.
- */
+// An idle connection has nothing to read. Readable means the app closed it or exited
 static bool isIdleSocketAlive(MprSocket *sp)
 {
     char    byte;
@@ -6943,9 +7781,7 @@ static void fastConnectorOutgoingService(HttpQueue *q)
     }
     req->app->lastActivity = q->net->http->now;
 
-    /*
-        Resume reading the request body now the app has taken what fastIncomingRequestPacket queued for it.
-     */
+    // Resume reading the request body now the app has taken what was queued
     if (q->count < q->max && httpIsQueueSuspended(req->stream->readq)) {
         httpResumeQueue(req->stream->readq, 0);
     }
@@ -7129,22 +7965,21 @@ static void encodeFastName(HttpPacket *packet, cchar *name, cchar *value)
 static void copyFastInner(HttpPacket *packet, cchar *key, cchar *value, cchar *prefix)
 {
     FastRequest *req;
+    cchar       *name;
 
     req = packet->data;
-    if (prefix) {
-        key = sjoin(prefix, key, NULL);
-    }
+    name = maMakeCgiVarName(prefix, key);
     /*
-        FastCGI params become environment variables in the application, so the same names a CGI child
-        must not receive are unsafe here, HTTP_PROXY above all. See httpIsCgiVarBlocked().
+        FastCGI params become environment variables in the application, so the names a CGI child must not receive are
+        unsafe here too. See httpIsCgiVarBlocked().
      */
-    if (httpIsCgiVarBlocked(key)) {
-        httpLog(req->trace, "tx.fast", "detail", "msg:Dropped unsafe FastCGI env, key:%s", key);
+    if (httpIsCgiVarBlocked(name)) {
+        httpLog(req->trace, "tx.fast", "detail", "msg:Dropped unsafe FastCGI env, key:%s", name);
         return;
     }
-    httpLog(req->trace, "tx.fast", "detail", "msg:FastCGI env, key:%s, value:%s", key,
-            httpIsRedactedHeader(key) ? "[redacted]" : value);
-    encodeFastName(packet, key, value);
+    httpLog(req->trace, "tx.fast", "detail", "msg:FastCGI env, key:%s, value:%s", name,
+            httpIsRedactedHeader(name) ? "[redacted]" : value);
+    encodeFastName(packet, name, value);
 }
 
 
@@ -7152,29 +7987,42 @@ static void copyFastVars(HttpPacket *packet, MprHash *vars, cchar *prefix)
 {
     FastRequest *req;
     MprKey      *kp;
+    cchar       *value;
 
     req = packet->data;
     for (ITERATE_KEYS(vars, kp)) {
-        if (!kp->data) {
+        if ((value = kp->data) == 0) {
             continue;
         }
-        /*
-            Exclude hop-by-hop headers and underscore names that alias hyphenated environment variables.
-         */
-        if (vars == req->stream->rx->headers && (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key))) {
-            continue;
+        if (vars == req->stream->rx->headers) {
+            // Exclude hop-by-hop headers and underscore names that alias hyphenated variables
+            if (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key)) {
+                continue;
+            }
+            if (scaselessmatch(kp->key, "cookie") && (value = maGetGatewayCookies(req->stream, value)) == 0) {
+                continue;
+            }
         }
-        copyFastInner(packet, kp->key, kp->data, prefix);
+        copyFastInner(packet, kp->key, value, prefix);
     }
 }
 
 
 static void copyFastParams(HttpPacket *packet, MprJson *params, cchar *prefix)
 {
-    MprJson *param;
-    int     i;
+    FastRequest *req;
+    MprJson     *param;
+    cchar       *name;
+    int         i;
 
+    req = packet->data;
     for (ITERATE_JSON(params, param, i)) {
+        // A parameter may not take the name of a variable the server defines, whatever the prefix
+        name = maMakeCgiVarName(prefix, param->name);
+        if (httpIsCgiParamBlocked(req->stream, name)) {
+            httpLog(req->trace, "tx.fast", "detail", "msg:Dropped parameter naming a server variable, key:%s", name);
+            continue;
+        }
         copyFastInner(packet, param->name, param->value, prefix);
     }
 }
@@ -7254,6 +8102,16 @@ static int fastConnectDirective(MaState *state, cchar *key, cchar *value)
                 return MPR_ERR_BAD_SYNTAX;
             }
         }
+    }
+    if (fast->port == 0 && !fast->launch) {
+        mprLog("fast error", 0, "FastConnect %s needs a port unless the app is launched", fast->endpoint);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    // A launched app inherits this listening socket. Require an address to avoid binding every interface
+    if (fast->launch && (fast->ip == 0 || *fast->ip == '\0' || smatch(fast->ip, "*"))) {
+        mprLog("fast error", 0, "FastConnect %s launch needs an explicit address, such as 127.0.0.1:%d",
+            fast->endpoint, fast->port);
+        return MPR_ERR_BAD_SYNTAX;
     }
     /*
         Pre-test the endpoint
@@ -7431,13 +8289,13 @@ static void fastInfo(void *ignored, MprSignal *sp)
 
 /************************************* Code ***********************************/
 /*
-    The close-on-exec pipe reports errno on failure and EOF on success. Between fork and exec, use only async-
-    signal-safe calls. Reap failed children before returning.
+    The close-on-exec pipe reports errno on failure and EOF on success. Between fork and exec, use only
+    async-signal-safe calls. Reap failed children before returning.
  */
 PUBLIC int maLaunchProgram(cchar *command, cchar **argv, cchar **envp, int stdinFd, bool keepStdio, int *execErrno)
 {
     ssize nbytes;
-    int   pid, status[2], statusFd, err;
+    int   pid, status[2], statusFd, nullFd, err;
 
     *execErrno = 0;
     if (pipe(status) < 0) {
@@ -7451,18 +8309,28 @@ PUBLIC int maLaunchProgram(cchar *command, cchar **argv, cchar **envp, int stdin
         return MPR_ERR_CANT_CREATE;
 
     } else if (pid == 0) {
-        /*
-            Move the status pipe above stdio before dup/close operations, then keep it at descriptor 3.
-         */
+        // Move the status pipe above stdio before dup/close operations, then keep it at descriptor 3
         close(status[0]);
         statusFd = fcntl(status[1], F_DUPFD, 3);
         close(status[1]);
-        if (stdinFd >= 0 && stdinFd != 0) {
+        if (stdinFd > 0) {
             dup2(stdinFd, 0);
+        } else if (stdinFd == 0) {
+            // dup2 onto itself would keep FD_CLOEXEC
+            fcntl(0, F_SETFD, 0);
         }
-        if (!keepStdio) {
-            close(1);
-            close(2);
+        // Point unused stdio at /dev/null so a closed 0-2 is not taken by the program's first socket or file
+        if ((nullFd = open("/dev/null", O_RDWR)) >= 0) {
+            if (stdinFd < 0) {
+                dup2(nullFd, 0);
+            }
+            if (!keepStdio) {
+                dup2(nullFd, 1);
+                dup2(nullFd, 2);
+            }
+            if (nullFd > 2) {
+                close(nullFd);
+            }
         }
         if (statusFd != 3) {
             dup2(statusFd, 3);
@@ -7478,7 +8346,7 @@ PUBLIC int maLaunchProgram(cchar *command, cchar **argv, cchar **envp, int stdin
     }
     close(status[1]);
 
-    //  Blocks only until the child execs or exits, both of which close the write end
+    // Blocks only until the child execs or exits, both of which close the write end
     err = 0;
     do {
         nbytes = read(status[0], &err, sizeof(err));
@@ -7544,6 +8412,7 @@ PUBLIC int maLaunchProgram(cchar *command, cchar **argv, cchar **envp, int stdin
 #define PROXY_PACKET_SIZE      8             //  Size of minimal Proxy packet
 
 #define PROXY_Q_SIZE           ((PROXY_PACKET_SIZE + 65535 + 8) * 2)
+#define PROXY_MAX_WAITERS      256           //  Requests that may wait for an app per route, more get a 503
 
 #ifndef PROXY_WAIT_TIMEOUT
 #define PROXY_WAIT_TIMEOUT     (10 * TPS)    //  Time to wait for a proxy
@@ -7555,6 +8424,14 @@ PUBLIC int maLaunchProgram(cchar *command, cchar **argv, cchar **envp, int stdin
 
 #ifndef PROXY_PROXY_TIMEOUT
 #define PROXY_PROXY_TIMEOUT    (300 * TPS)   //  Default inactivity time to preserve idle proxy
+#endif
+
+#ifndef PROXY_STOP_GRACE
+#define PROXY_STOP_GRACE       (2 * TPS)     //  Time an app has to exit after SIGTERM before it is sent SIGKILL
+#endif
+
+#ifndef PROXY_STOP_TIMEOUT
+#define PROXY_STOP_TIMEOUT     (10 * TPS)    //  Time at shutdown to wait for SIGKILL to take effect
 #endif
 
 #ifndef PROXY_WATCHDOG_TIMEOUT
@@ -7579,8 +8456,10 @@ typedef struct Proxy {
     MprTicks proxyTimeout;                  //  Timeout for an idle proxy to be maintained
     MprList *apps;                          //  List of active apps
     MprList *idleApps;                      //  Idle apps
+    MprList *stopping;                      //  Apps sent SIGTERM and not yet reaped
     MprMutex *mutex;                        //  Multithread sync
-    MprCond *cond;                          //  Condition to wait for available app
+    MprList *waiters;                       //  Requests waiting for an app, oldest first
+    MprTicks waitTimeout;                   //  Time a request waits for an app to become available
     HttpLimits *limits;                     //  Proxy connection limits
     MprSsl *ssl;                            //  SSL configuration
     MprEvent *timer;                        //  Timer to check for idle apps
@@ -7600,13 +8479,24 @@ typedef struct ProxyApp {
     MprSignal *signal;                      // Mpr signal handler for child death
     bool destroy;                           // Must destroy app
     bool destroyed;                         // App has been destroyed
+    bool terminated;                        // App has been sent SIGTERM
     int inUse;                              // In use counter
     int pid;                                // Process ID of the app
     int seqno;                              // App seqno for trace
     uint64 nextID;                          // Next request ID for this app
     MprList *networks;                      // Open network connections
+    MprList *parking;                       // Networks to pool once their current IO event completes
     MprList *requests;                      // Current requests
 } ProxyApp;
+
+// Request states. A waiting request holds no worker thread: it is parked on Proxy.waiters until an app frees.
+#define PROXY_REQ_NEW          0
+#define PROXY_REQ_WAITING      1            //  On Proxy.waiters, no app
+#define PROXY_REQ_WAKING       2            //  Taken off Proxy.waiters, a wake event will retry the acquire
+#define PROXY_REQ_CONNECTING   3            //  Has an app, no network yet
+#define PROXY_REQ_ACTIVE       4            //  Connected to the backend
+#define PROXY_REQ_FAILED       5
+#define PROXY_REQ_CLOSED       6
 
 /*
     Per request instance
@@ -7620,6 +8510,17 @@ typedef struct ProxyRequest {
     HttpTrace *trace;                       // Default tracing configuration
     MprList *held;                          // Client bytes held until the backend accepts an upgrade
     int upgrade;                            // PROXY_UPGRADE_* state of a client upgrade request
+    int state;
+    int backoff;                            // Delay in msec before the next connect attempt to a starting app
+    bool deferred;                          // Open returned before the backend connection was ready
+    bool hold;                              // Body is held until complete before a backend is acquired
+    bool earlySuspended;                    // Read queue suspended while early packets are held
+    MprTicks connectDeadline;               // When to stop trying to connect to a starting app
+    MprEvent *timer;                        // Deadline for the wait for an app
+    MprEvent *event;                        // Pending wake or connect retry event
+    MprList *early;                         // Client body packets received before the backend was connected
+    MprOff earlyBytes;
+    HttpQueue *readq;                       // Incoming queue that received early packets
 } ProxyRequest;
 
 #define PROXY_UPGRADE_NONE     0
@@ -7637,17 +8538,25 @@ typedef struct ProxyRequest {
 static Proxy *allocProxy(HttpRoute *route);
 static void proxyTerminator(int state, int exitStrategy, int status);
 static ProxyApp *allocProxyApp(Proxy *proxy);
-static ProxyRequest *allocProxyRequest(ProxyApp *app, HttpNet *net, HttpStream *stream);
+static ProxyRequest *allocProxyRequest(Proxy *proxy, HttpStream *stream);
+static ProxyApp *acquireProxyApp(Proxy *proxy, HttpStream *stream, bool *failed);
+static int connectProxyRequest(ProxyRequest *req);
+static bool parkProxyRequest(ProxyRequest *req);
+static void proxyConnectRetry(ProxyRequest *req, MprEvent *event);
+static void proxyWaitTimeout(ProxyRequest *req, MprEvent *event);
+static void proxyWakeRequest(ProxyRequest *req, MprEvent *event);
+static void startProxyRequest(ProxyRequest *req);
+static void wakeProxyWaiter(Proxy *proxy);
 static void closeAppNetworks(ProxyApp *app);
 static Proxy *getProxy(HttpRoute *route);
-static ProxyApp *getProxyApp(Proxy *proxy, HttpStream *stream);
-static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher);
+static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher, bool *retry);
 static void killProxyApp(ProxyApp *app);
+static void killStuckProxyApp(ProxyApp *app, MprEvent *event);
+static void waitForProxyApps(Proxy *proxy);
 static void manageProxy(Proxy *proxy, int flags);
 static void manageProxyApp(ProxyApp *app, int flags);
 static void manageProxyRequest(ProxyRequest *proxyRequest, int flags);
 static void proxyAbortRequest(ProxyRequest *req);
-static void proxyDestroyNet(HttpNet *net);
 static void proxyCloseRequest(HttpQueue *q);
 static int proxyCloseConfigDirective(MaState *state, cchar *key, cchar *value);
 static int proxyConfigDirective(MaState *state, cchar *key, cchar *value);
@@ -7667,9 +8576,10 @@ static void proxyStreamIncoming(HttpQueue *q);
 static void proxyStreamOutgoing(HttpQueue *q);
 static ProxyApp *startProxyApp(Proxy *proxy, HttpStream *stream);
 static void proxyMaintenance(Proxy *proxy);
-static void releaseAppNetworks(ProxyApp *app);
+static void parkProxyNetwork(ProxyApp *app, HttpNet *net);
+static void proxyIdleIO(HttpNet *net, MprEvent *event);
 static void releaseProxyApp(Proxy *proxy, ProxyApp *app);
-static void forwardCookies(HttpStream *proxyStream, cchar *cookies, cchar *name);
+static bool isConnectionListed(cchar *connection, cchar *key);
 static void resolveUpgrade(ProxyRequest *req, bool switched);
 static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream);
 static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream);
@@ -7744,6 +8654,46 @@ static void proxyTerminator(int state, int exitStrategy, int status)
             killProxyApp(app);
         }
         unlock(proxy);
+        waitForProxyApps(proxy);
+    }
+}
+
+
+/*
+    Wait for apps sent SIGTERM to be reaped, sending SIGKILL to those that ignore it. Reap directly as SIGCHLD may
+    not run.
+ */
+static void waitForProxyApps(Proxy *proxy)
+{
+    ProxyApp *app;
+    MprTicks mark;
+    int      i, killed;
+
+    mark = mprGetTicks();
+    killed = 0;
+    for (;;) {
+        lock(proxy);
+        for (i = mprGetListLength(proxy->stopping) - 1; i >= 0; i--) {
+            if ((app = mprGetItem(proxy->stopping, i)) != 0) {
+                proxyDeath(app, app->signal);
+            }
+        }
+        if (mprGetListLength(proxy->stopping) == 0) {
+            unlock(proxy);
+            break;
+        }
+        if (!killed && mprGetElapsedTicks(mark) >= PROXY_STOP_GRACE) {
+            for (ITERATE_ITEMS(proxy->stopping, app, i)) {
+                killStuckProxyApp(app, NULL);
+            }
+            killed = 1;
+        }
+        unlock(proxy);
+        if (mprGetElapsedTicks(mark) >= PROXY_STOP_GRACE + PROXY_STOP_TIMEOUT) {
+            mprLog("proxy error", 0, "Cannot stop proxy apps");
+            break;
+        }
+        mprSleep(1);
     }
 }
 
@@ -7753,63 +8703,272 @@ static void proxyTerminator(int state, int exitStrategy, int status)
  */
 static int proxyOpenRequest(HttpQueue *q)
 {
-    HttpNet      *proxyNet;
     HttpStream   *stream;
+    HttpRx       *rx;
     Proxy        *proxy;
-    ProxyApp     *app;
     ProxyRequest *req;
 
     stream = q->stream;
+
+#if ME_HTTP_WEB_SOCKETS
+    if (scaselessmatch(stream->rx->upgrade, "websocket") && !httpWebSocketOriginPermitted(stream, stream->rx->route)) {
+        httpError(stream, HTTP_CLOSE | HTTP_CODE_FORBIDDEN, "WebSocket origin not permitted");
+        return MPR_ERR_CANT_OPEN;
+    }
+#endif
 
     /*
         Get a Proxy instance for this route. First time, this will allocate a new Proxy instance. Second and
         subsequent times, will reuse the existing instance.
      */
     proxy = getProxy(stream->rx->route);
-
-    /*
-        Get a ProxyApp instance. This will reuse an existing Proxy app if possible. Otherwise,
-        it will launch a new Proxy app if within limits. Otherwise it will wait until one becomes available.
-     */
-    if ((app = getProxyApp(proxy, stream)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate ProxyApp for route %s",
-                  stream->rx->route->pattern);
-        return MPR_ERR_CANT_OPEN;
-    }
-
-    /*
-        Get or allocate a network connection to the proxy
-        Use the streams dispatcher so that events on the proxy network are serialized with respect to the client
-           network.
-        This means we don't need locking to serialize access from the client network events to the proxy network and
-           vice versa.
-     */
-    if ((proxyNet = getProxyNetwork(app, stream->dispatcher)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate network for proxy %s",
-                  stream->rx->route->pattern);
-        releaseProxyApp(proxy, app);
-        return MPR_ERR_CANT_OPEN;
-    }
-    proxyNet->trace = proxy->trace;
-
-    /*
-        Allocate a per-request instance
-     */
-    if ((req = allocProxyRequest(app, proxyNet, stream)) == 0) {
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate proxy request for proxy %s",
-                  stream->rx->route->pattern);
-        httpDestroyNet(proxyNet);
-        releaseProxyApp(proxy, app);
-        return MPR_ERR_CANT_OPEN;
-    }
+    req = allocProxyRequest(proxy, stream);
     q->queueData = q->pair->queueData = req;
 
-    transferClientHeaders(stream, req->proxyStream);
-    httpSetStreamNotifier(stream, proxyFrontNotifier);
-    httpEnableNetEvents(proxyNet);
+    /*
+        Receive a body fully before acquiring a backend when it is of undeclared length or within LimitRequestForm, so
+        a trickling client does not hold a backend slot. Larger bodies must declare a length and are streamed.
+        An upgrade request carries no body to hold.
+     */
+    rx = stream->rx;
+    if (!rx->eof && !rx->upgrade && (rx->length < 0 ||
+            (stream->limits->rxFormSize != HTTP_UNLIMITED && rx->length <= stream->limits->rxFormSize))) {
+        req->hold = 1;
+        return 0;
+    }
+    return connectProxyRequest(req);
+}
+
+/*
+    Client and backend networks share a dispatcher so their events can access request state without locking.
+ */
+static int connectProxyRequest(ProxyRequest *req)
+{
+    HttpNet    *net;
+    HttpStream *stream;
+    Proxy      *proxy;
+    ProxyApp   *app;
+    bool       failed, retry;
+    int        close;
+
+    proxy = req->proxy;
+    stream = req->stream;
+
+    lock(proxy);
+    if (req->state == PROXY_REQ_CLOSED || stream->error) {
+        if (req->state == PROXY_REQ_WAKING) {
+            wakeProxyWaiter(proxy);
+        }
+        if (req->state != PROXY_REQ_CLOSED) {
+            req->state = PROXY_REQ_FAILED;
+        }
+        unlock(proxy);
+        return MPR_ERR_CANT_OPEN;
+    }
+    if (!req->app) {
+        failed = 0;
+        if ((app = acquireProxyApp(proxy, stream, &failed)) == 0) {
+            if (!failed && parkProxyRequest(req)) {
+                unlock(proxy);
+                return 0;
+            }
+            req->state = PROXY_REQ_FAILED;
+            unlock(proxy);
+            if (failed) {
+                httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate ProxyApp for route %s",
+                          stream->rx->route->pattern);
+            } else {
+                httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Too many requests waiting for a proxy app");
+            }
+            return MPR_ERR_CANT_OPEN;
+        }
+        req->app = app;
+        req->state = PROXY_REQ_CONNECTING;
+        req->backoff = 1;
+        req->connectDeadline = mprGetTicks() + PROXY_CONNECT_TIMEOUT;
+        mprRemoveEvent(req->timer);
+        req->timer = 0;
+    }
+    app = req->app;
+    unlock(proxy);
+
+    net = getProxyNetwork(app, stream->dispatcher, &retry);
+
+    if (!net && retry && mprGetTicks() < req->connectDeadline) {
+        // A launched backend is still starting: retry from a timer rather than sleeping on this worker
+        lock(proxy);
+        req->deferred = 1;
+        req->event = mprCreateEvent(stream->dispatcher, "proxy-connect", req->backoff, proxyConnectRetry, req, 0);
+        req->backoff = min(req->backoff * 2, 2000);
+        unlock(proxy);
+        return 0;
+    }
+    // A deferred request has unread input that nothing else will consume, so close the connection
+    close = req->deferred ? HTTP_CLOSE : 0;
+    if (!net) {
+        httpError(stream, close | HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate network for proxy %s",
+                  stream->rx->route->pattern);
+    } else {
+        net->trace = proxy->trace;
+        req->proxyNet = net;
+        if ((req->proxyStream = proxyCreateStream(req)) == 0) {
+            httpError(stream, close | HTTP_CODE_SERVICE_UNAVAILABLE, "Cannot allocate proxy request for proxy %s",
+                      stream->rx->route->pattern);
+            httpDestroyNet(net);
+            req->proxyNet = 0;
+            net = 0;
+        }
+    }
+    if (!net) {
+        req->state = PROXY_REQ_FAILED;
+        req->app = 0;
+        releaseProxyApp(proxy, app);
+        return MPR_ERR_CANT_OPEN;
+    }
+    lock(proxy);
+    mprAddItem(app->requests, req);
+    req->state = PROXY_REQ_ACTIVE;
+    unlock(proxy);
+    startProxyRequest(req);
     return 0;
 }
 
+
+// The backend is connected: send the request headers and the body that arrived while the request waited.
+static void startProxyRequest(ProxyRequest *req)
+{
+    HttpPacket *packet;
+    HttpStream *stream;
+    MprList    *early;
+    int        next;
+
+    stream = req->stream;
+    transferClientHeaders(stream, req->proxyStream);
+    httpSetStreamNotifier(stream, proxyFrontNotifier);
+    httpEnableNetEvents(req->proxyNet);
+    if (req->upgrade == PROXY_UPGRADE_PENDING) {
+        // A deferred upgrade can reach the handler before the backend notifier is installed
+        req->proxyStream->upgraded = 1;
+        httpPutPacket(req->proxyStream->writeq, httpCreateDataPacket(0));
+        httpServiceNetQueues(req->proxyNet, 0);
+        httpEnableNetEvents(req->proxyNet);
+    }
+    if ((early = req->early) != 0) {
+        req->early = 0;
+        if (req->earlySuspended) {
+            req->earlySuspended = 0;
+            httpResumeQueue(req->readq, 0);
+        }
+        for (ITERATE_ITEMS(early, packet, next)) {
+            //  The end of the request headers is not the end of an upgraded tunnel
+            if (req->upgrade == PROXY_UPGRADE_PENDING && (packet->flags & HTTP_PACKET_END)) {
+                continue;
+            }
+            proxyClientIncoming(req->readq, packet);
+        }
+        //  The replayed body queued output for the backend
+        httpServiceNetQueues(req->proxyNet, 0);
+        httpEnableNetEvents(req->proxyNet);
+    }
+}
+
+
+// Caller holds lock(proxy). A woken request that loses its slot returns to the front with its original deadline.
+static bool parkProxyRequest(ProxyRequest *req)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    req->deferred = 1;
+    if (req->state == PROXY_REQ_WAKING) {
+        mprInsertItemAtPos(proxy->waiters, 0, req);
+    } else {
+        if (mprGetListLength(proxy->waiters) >= PROXY_MAX_WAITERS) {
+            return 0;
+        }
+        mprAddItem(proxy->waiters, req);
+        req->timer = mprCreateEvent(req->stream->dispatcher, "proxy-wait", proxy->waitTimeout, proxyWaitTimeout, req,
+                                    0);
+    }
+    req->state = PROXY_REQ_WAITING;
+    return 1;
+}
+
+
+// Caller holds lock(proxy). Wake the oldest waiter on its own dispatcher so a launch uses its request data.
+static void wakeProxyWaiter(Proxy *proxy)
+{
+    ProxyRequest *req;
+
+    if ((req = mprGetFirstItem(proxy->waiters)) != 0) {
+        mprRemoveItemAtPos(proxy->waiters, 0);
+        req->state = PROXY_REQ_WAKING;
+        req->event = mprCreateEvent(req->stream->dispatcher, "proxy-wake", 0, proxyWakeRequest, req, 0);
+    }
+}
+
+
+static void proxyWakeRequest(ProxyRequest *req, MprEvent *event)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    lock(proxy);
+    if (req->state != PROXY_REQ_WAKING) {
+        unlock(proxy);
+        return;
+    }
+    req->event = 0;
+    unlock(proxy);
+    connectProxyRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void proxyConnectRetry(ProxyRequest *req, MprEvent *event)
+{
+    Proxy *proxy;
+
+    proxy = req->proxy;
+    lock(proxy);
+    if (req->state != PROXY_REQ_CONNECTING) {
+        unlock(proxy);
+        return;
+    }
+    req->event = 0;
+    unlock(proxy);
+    connectProxyRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void proxyWaitTimeout(ProxyRequest *req, MprEvent *event)
+{
+    HttpStream *stream;
+    Proxy      *proxy;
+
+    proxy = req->proxy;
+    stream = req->stream;
+    lock(proxy);
+    if (req->state != PROXY_REQ_WAITING && req->state != PROXY_REQ_WAKING) {
+        unlock(proxy);
+        return;
+    }
+    mprRemoveItem(proxy->waiters, req);
+    mprRemoveEvent(req->event);
+    if (req->state == PROXY_REQ_WAKING) {
+        wakeProxyWaiter(proxy);
+    }
+    req->event = 0;
+    req->timer = 0;
+    req->state = PROXY_REQ_FAILED;
+    unlock(proxy);
+    mprLog("proxy", 0, "Cannot acquire available proxy for %s, running %d", stream->rx->route->pattern,
+           mprGetListLength(proxy->apps));
+    httpError(stream, HTTP_CLOSE | HTTP_CODE_SERVICE_UNAVAILABLE, "Timed out waiting for a proxy app for route %s",
+              stream->rx->route->pattern);
+    httpServiceNetQueues(stream->net, 0);
+}
 
 /*
     Release a proxy app and request when the request completes. This closes the connection to the Proxy app.
@@ -7819,14 +8978,26 @@ static void proxyCloseRequest(HttpQueue *q)
     ProxyRequest *req;
 
     req = q->queueData;
-    mprRemoveItem(req->app->requests, req);
-    releaseProxyApp(req->proxy, req->app);
+    lock(req->proxy);
+    if (req->state == PROXY_REQ_WAITING) {
+        mprRemoveItem(req->proxy->waiters, req);
+    } else if (req->state == PROXY_REQ_WAKING) {
+        wakeProxyWaiter(req->proxy);
+    }
+    req->state = PROXY_REQ_CLOSED;
+    mprRemoveEvent(req->timer);
+    mprRemoveEvent(req->event);
+    req->timer = req->event = 0;
+    unlock(req->proxy);
+    if (req->app) {
+        mprRemoveItem(req->app->requests, req);
+        releaseProxyApp(req->proxy, req->app);
+    }
 }
 
-
 /*
-    Release the app even after a failed open; the pipeline closes only successful opens. Retire failed, exhausted or
-    exited apps; otherwise return them to the idle list.
+    Release the app even after a failed open. Retire failed, exhausted or exited apps; otherwise return them to the
+    idle list.
  */
 static void releaseProxyApp(Proxy *proxy, ProxyApp *app)
 {
@@ -7852,14 +9023,13 @@ static void releaseProxyApp(Proxy *proxy, ProxyApp *app)
         } else {
             app->lastActive = mprGetTicks();
             mprAddItem(proxy->idleApps, app);
-            releaseAppNetworks(app);
         }
         httpLog(proxy->trace, "proxy", "context",
                 "msg:%s, pid:%d, idle:%d, active:%d, id:%lld, maxRequests:%lld, destroy:%d, nextId:%lld",
                 msg, app->pid, mprGetListLength(proxy->idleApps), mprGetListLength(proxy->apps),
                 app->nextID, proxy->maxRequests, app->destroy, app->nextID);
-        mprSignalCond(proxy->cond);
     }
+    wakeProxyWaiter(proxy);
     unlock(proxy);
 }
 
@@ -7872,19 +9042,20 @@ static void proxyStartRequest(HttpQueue *q)
 
     req = q->queueData;
     stream = q->stream;
-    rx = q->stream->rx;
-    if (smatch(rx->upgrade, "websocket")) {
+    rx = stream->rx;
+    if (scaselessmatch(rx->upgrade, "websocket")) {
         stream->keepAliveCount = 0;
         stream->upgraded = 1;
-        req->proxyStream->upgraded = 1;
         rx->eof = 0;
         rx->remainingContent = HTTP_UNLIMITED;
         //  Client bytes after the request headers belong to the tunnel only once the backend answers 101
         req->upgrade = PROXY_UPGRADE_PENDING;
         req->held = mprCreateList(0, 0);
+        if (req->proxyStream) {
+            req->proxyStream->upgraded = 1;
+        }
     }
 }
-
 
 static Proxy *allocProxy(HttpRoute *route)
 {
@@ -7895,8 +9066,10 @@ static Proxy *allocProxy(HttpRoute *route)
     proxy->name = sclone(route->pattern);
     proxy->apps = mprCreateList(0, 0);
     proxy->idleApps = mprCreateList(0, 0);
+    proxy->stopping = mprCreateList(0, 0);
     proxy->mutex = mprCreateLock();
-    proxy->cond = mprCreateCond();
+    proxy->waiters = mprCreateList(0, 0);
+    proxy->waitTimeout = PROXY_WAIT_TIMEOUT;
     proxy->multiplex = PROXY_MAX_MULTIPLEX;
     proxy->maxRequests = PROXY_MAX_REQUESTS;
     proxy->minApps = PROXY_MIN_PROXIES;
@@ -7919,7 +9092,7 @@ static void manageProxy(Proxy *proxy, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
         mprMark(proxy->apps);
-        mprMark(proxy->cond);
+        mprMark(proxy->waiters);
         mprMark(proxy->endpoint);
         mprMark(proxy->idleApps);
         mprMark(proxy->ip);
@@ -7928,6 +9101,7 @@ static void manageProxy(Proxy *proxy, int flags)
         mprMark(proxy->name);
         mprMark(proxy->mutex);
         mprMark(proxy->ssl);
+        mprMark(proxy->stopping);
         mprMark(proxy->timer);
         mprMark(proxy->trace);
     }
@@ -8057,6 +9231,7 @@ static void proxyBackNotifier(HttpStream *proxyStream, int event, int arg)
 {
     ProxyRequest *req;
     HttpNet      *net;
+    bool         retiring;
 
     net = proxyStream->net;
     assert(net->endpoint == 0);
@@ -8074,16 +9249,25 @@ static void proxyBackNotifier(HttpStream *proxyStream, int event, int arg)
 
     case HTTP_EVENT_DONE:
         httpLogStream(proxyStream, "tx.proxy", "result", "msg:Request complete");
+        // A network being destroyed must never be pooled: nothing would take it out of parking again.
+        retiring = net->destroyed || mprLookupItem(net->streams, proxyStream) < 0;
         if (proxyStream->error) {
             proxyAbortRequest(req);
         }
         httpDestroyStream(proxyStream);
         req->proxyStream = 0;
 
-        if (net->error || proxyStream->upgraded || (net->protocol < 2 && proxyStream->keepAliveCount <= 0)) {
+        if (retiring) {
+            break;
+        }
+        if (net->error || net->eof || proxyStream->error || proxyStream->upgraded ||
+            (net->protocol < 2 && proxyStream->keepAliveCount <= 0)) {
             httpDestroyNet(net);
         } else {
-            mprPushItem(req->app->networks, net);
+            // Another request may take a pooled network at once, so pool it only when this IO event is done with it
+            lock(req->proxy);
+            mprAddItem(req->app->parking, net);
+            unlock(req->proxy);
         }
         break;
 
@@ -8123,11 +9307,23 @@ static void proxyNetCallback(HttpNet *net, int event)
         return;
     }
     switch (event) {
-    case HTTP_NET_ERROR:
-    case HTTP_NET_EOF:
+    case HTTP_NET_DESTROY:
+        //  A network being destroyed leaves the pool, whatever path destroys it
         lock(app->proxy);
         mprRemoveItem(app->networks, net);
-        httpDestroyNet(net);
+        mprRemoveItem(app->parking, net);
+        unlock(app->proxy);
+        break;
+
+    case HTTP_NET_ERROR:
+    case HTTP_NET_EOF:
+        // Deliver EOF to an active stream so it can complete a close-delimited response or report truncation
+        lock(app->proxy);
+        if (mprGetListLength(net->streams) == 0) {
+            mprRemoveItem(app->networks, net);
+            mprRemoveItem(app->parking, net);
+            httpDestroyNet(net);
+        }
         unlock(app->proxy);
         break;
 
@@ -8140,22 +9336,44 @@ static void proxyNetCallback(HttpNet *net, int event)
 
 /*
     When we get an IO event on a network, service the associated other network on the same proxy request.
+    Backend networks of completed requests are pooled here, once nothing on this dispatcher still uses them.
  */
 static void proxyIO(HttpNet *net, int event)
 {
-    HttpNet *n;
-    int     more, next;
+    MprDispatcher *dispatcher;
+    ProxyApp      *app;
+    HttpNet       *n;
+    int           more, next;
 
+    dispatcher = net->dispatcher;
     do {
         more = 0;
         for (ITERATE_ITEMS(HTTP->networks, n, next)) {
-            if (n->dispatcher && n->dispatcher == net->dispatcher && n->serviceq->scheduleNext != n->serviceq &&
+            if (n->dispatcher && n->dispatcher == dispatcher && n->serviceq->scheduleNext != n->serviceq &&
                 !n->destroyed) {
                 httpServiceNet(n);
                 more = 1;
             }
         }
     } while (more);
+
+    for (ITERATE_ITEMS(HTTP->networks, n, next)) {
+        if (n->dispatcher == dispatcher && n->callback == proxyNetCallback && (app = n->data) != 0) {
+            lock(app->proxy);
+            if (mprRemoveItem(app->parking, n) >= 0) {
+                if (app->destroy || app->destroyed) {
+                    httpDestroyNet(n);
+                } else {
+                    parkProxyNetwork(app, n);
+                }
+                //  A destroyed network leaves HTTP->networks
+                if (mprGetItem(HTTP->networks, next - 1) != n) {
+                    next--;
+                }
+            }
+            unlock(app->proxy);
+        }
+    }
 }
 
 
@@ -8175,12 +9393,62 @@ static void proxyClientIncoming(HttpQueue *q, HttpPacket *packet)
     if ((req = q->queueData) == 0) {
         return;
     }
-    proxyStream = req->proxyStream;
+    if (req->state != PROXY_REQ_ACTIVE) {
+        // startProxyRequest forwards queued packets once the backend connects
+        if (req->state == PROXY_REQ_FAILED || req->state == PROXY_REQ_CLOSED) {
+            return;
+        }
+        if (!req->early) {
+            req->early = mprCreateList(0, 0);
+        }
+        req->readq = q;
+        req->earlyBytes += httpGetPacketLength(packet);
+        mprAddItem(req->early, packet);
+        if (req->hold) {
+            /*
+                A held body is kept in memory without flow control, so it is bounded. The backend is acquired once the
+                body has arrived; startProxyRequest then replays the held packets.
+             */
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->earlyBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                req->early = 0;
+                return;
+            }
+            if (packet->flags & HTTP_PACKET_END) {
+                req->hold = 0;
+                if (stream->error || connectProxyRequest(req) < 0) {
+                    // The held body has no backend to go to: release it and let the error response complete
+                    req->early = 0;
+                    httpFinalizeInput(stream);
+                }
+            }
+            return;
+        }
+        if (req->earlyBytes >= PROXY_Q_SIZE && !req->earlySuspended) {
+            req->earlySuspended = 1;
+            httpSuspendQueue(q);
+        }
+        return;
+    }
+    if ((proxyStream = req->proxyStream) == 0) {
+        //  The backend finished first: discard the rest of the body. An upgraded tunnel ends with its backend.
+        if (packet->flags & HTTP_PACKET_END) {
+            httpFinalizeInput(stream);
+        } else if (stream->upgraded) {
+            httpError(stream, HTTP_ABORT | HTTP_CODE_COMMS_ERROR, "Proxy tunnel closed by the backend");
+        }
+        return;
+    }
     packet->stream = proxyStream;
 
     if (packet->flags & HTTP_PACKET_END) {
         httpFinalizeInput(stream);
-        if (stream->net->protocol < 0 && stream->rx->remainingContent > 0) {
+        //  HTTP/2 bodies have no declared length to fall short of
+        if (stream->net->protocol < 2 && stream->rx->remainingContent > 0) {
             httpError(stream, HTTP_CODE_BAD_REQUEST, "Client supplied insufficient body data");
         } else {
             httpFinalizeOutput(proxyStream);
@@ -8195,9 +9463,8 @@ static void proxyClientIncoming(HttpQueue *q, HttpPacket *packet)
     } else {
         httpPutPacket(proxyStream->writeq, packet);
         /*
-            Body packets are dispatched to this routine directly, so stream->readq->count never rises and the
-            generic room test upstream always finds space no matter how far behind the proxy is. Suspend the read
-            queue while the proxy is behind; proxyStreamOutgoing resumes it as the proxy drains.
+            Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while
+            the proxy is behind; proxyStreamOutgoing resumes it as the proxy drains.
          */
         if (proxyStream->writeq->count >= proxyStream->writeq->max) {
             httpSuspendQueue(q);
@@ -8281,10 +9548,7 @@ static void proxyStreamIncoming(HttpQueue *q)
 }
 
 
-/*
-    Send the request body on to the proxy and pass back-pressure to the client.
-    The queue is the proxyStream writeq (QueueHead-tx)
- */
+// Send the request body on to the proxy and pass back-pressure to the client
 static void proxyStreamOutgoing(HttpQueue *q)
 {
     HttpPacket   *packet;
@@ -8301,9 +9565,7 @@ static void proxyStreamOutgoing(HttpQueue *q)
         }
         httpPutPacketToNext(q, packet);
     }
-    /*
-        Manual flow control to the client stream. Resume reading the request body now the proxy has drained.
-     */
+    // Resume reading the request body now the proxy has drained
     if ((stream = req->stream) != 0 && httpIsQueueSuspended(stream->readq)) {
         httpResumeQueue(stream->readq, 0);
     }
@@ -8319,7 +9581,7 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
     MprKey  *kp;
     HttpUri *target, *proxyApp, *uri;
     bool    local;
-    cchar   *hval, *location;
+    cchar   *connection, *location;
     int     complete;
 
     assert(stream);
@@ -8327,18 +9589,30 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
 
     httpLogStream(proxyStream, "rx.proxy", "result", "msg:Received headers from proxy");
 
+    // Completing a stream advances it through PARSED even if the backend never sends a status line
+    if (proxyStream->error || proxyStream->rx->status < HTTP_CODE_CONTINUE) {
+        httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_GATEWAY, "Backend closed the connection before responding");
+        return;
+    }
+    // A switched backend connection must never return to the pool
+    if (proxyStream->rx->status == HTTP_CODE_SWITCHING && !proxyStream->upgraded) {
+        httpError(proxyStream, HTTP_CLOSE | HTTP_CODE_BAD_GATEWAY, "Backend switched protocols without an upgrade");
+        return;
+    }
     /*
-        Hop-by-hop fields describe the backend connection, not the response. Upgrade is kept for a 101.
-        Keep Connection: Close.
+        Hop-by-hop fields, and fields the backend names in Connection, describe the backend connection, not the
+        response. Upgrade is kept for a 101, and Connection: Close.
      */
+    connection = mprLookupKey(proxyStream->rx->headers, "Connection");
     for (ITERATE_KEYS(proxyStream->rx->headers, kp)) {
-        if (httpIsHopByHopHeader(kp->key) &&
-            !(scaselessmatch(kp->key, "Upgrade") && proxyStream->rx->status == HTTP_CODE_SWITCHING)) {
+        if ((httpIsHopByHopHeader(kp->key) &&
+             !(scaselessmatch(kp->key, "Upgrade") && proxyStream->rx->status == HTTP_CODE_SWITCHING)) ||
+            isConnectionListed(connection, kp->key)) {
             continue;
         }
         httpSetHeaderString(stream, kp->key, kp->data);
     }
-    if ((hval = mprLookupKey(proxyStream->rx->headers, "Connection")) != 0 && scaselesscontains(hval, "Close")) {
+    if (connection && scaselesscontains(connection, "Close")) {
         httpSetHeaderString(stream, "Connection", "Close");
     }
     httpRemoveHeader(stream, "Content-Length");
@@ -8379,9 +9653,8 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
                 complete = HTTP_COMPLETE_URI;
             } else {
                 /*
-                    No CanonicalName. Do not build an absolute URL out of rx->parsedUri: its host is
-                    the client's own Host header, checked for character class and nothing else, so the
-                    client would be choosing the domain it is redirected to. Emit a relative reference instead.
+                    No CanonicalName. Emit a relative reference: the host in rx->parsedUri is the client's own Host
+                    header, so the client would choose the redirect domain.
                  */
                 uri = httpCloneUri(target, 0);
                 uri->scheme = 0;
@@ -8415,6 +9688,25 @@ static void transferProxyHeaders(HttpStream *proxyStream, HttpStream *stream)
 }
 
 
+/*
+    Test if the Connection value names the field as one for the backend hop only. Upgrade is handled by the caller.
+ */
+static bool isConnectionListed(cchar *connection, cchar *key)
+{
+    char *field, *tok;
+
+    if (!connection || scaselessmatch(key, "Upgrade")) {
+        return 0;
+    }
+    for (field = stok(sclone(connection), ", \t", &tok); field; field = stok(NULL, ", \t", &tok)) {
+        if (scaselessmatch(field, key)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 /* Forward held client bytes only after a 101 response. Otherwise discard them and close after the response. */
 static void resolveUpgrade(ProxyRequest *req, bool switched)
 {
@@ -8444,6 +9736,13 @@ static void resolveUpgrade(ProxyRequest *req, bool switched)
 }
 
 
+// Fields a backend may trust as set by its proxy. Appweb sets its own copy, so any client copy is dropped.
+static cchar *clientForwardingHeaders[] = {
+    "Forwarded", "Front-End-Https", "X-Canonical", "X-Forwarded-Host", "X-Forwarded-Port", "X-Forwarded-Prefix",
+    "X-Forwarded-Scheme", "X-Forwarded-Server", "X-Forwarded-Ssl", "X-Hostname", "X-Original-URL", "X-Rewrite-URL",
+    "X-Url-Scheme", NULL
+};
+
 /*
     Transfer request headers from the client to the proxy
  */
@@ -8452,7 +9751,7 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     MprKey    *kp;
     HttpHost  *host;
     HttpRoute *route;
-    cchar     *hval;
+    cchar     **cp, *hval;
     bool      authenticated;
 
     assert(stream);
@@ -8462,13 +9761,13 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     route = stream->rx->route;
 
     /*
-        A credential Appweb has consumed to authenticate this route is not passed on. Hop-by-hop fields describe
-        the client connection. Upgrade and Connection: Upgrade are kept for WebSockets.
+        A credential Appweb has consumed is not passed on. Hop-by-hop fields describe the client connection. Upgrade
+        is kept for WebSockets. Underscore names are dropped as they alias hyphenated fields in a backend.
      */
     authenticated = route->auth && route->auth->type;
     for (ITERATE_KEYS(stream->rx->headers, kp)) {
-        if ((httpIsHopByHopHeader(kp->key) && !scaselessmatch(kp->key, "Upgrade")) ||
-            (authenticated && (scaselessmatch(kp->key, "Authorization") || scaselessmatch(kp->key, "Cookie")))) {
+        if ((httpIsHopByHopHeader(kp->key) && !scaselessmatch(kp->key, "Upgrade")) || schr(kp->key, '_') ||
+            scaselessmatch(kp->key, "Cookie") || (authenticated && scaselessmatch(kp->key, "Authorization"))) {
             continue;
         }
         httpSetHeaderString(proxyStream, kp->key, kp->data);
@@ -8476,20 +9775,16 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     if ((hval = mprLookupKey(stream->rx->headers, "Connection")) != 0 && scaselesscontains(hval, "Upgrade")) {
         httpSetHeaderString(proxyStream, "Connection", "Upgrade");
     }
-    if (authenticated) {
-        forwardCookies(proxyStream, mprLookupKey(stream->rx->headers, "Cookie"),
-                       route->cookie ? route->cookie : HTTP_SESSION_COOKIE);
+    // The backend receives the cookies a CGI program would: this server's own session cookie is kept back
+    if ((hval = maGetGatewayCookies(stream, mprLookupKey(stream->rx->headers, "Cookie"))) != 0) {
+        httpSetHeaderString(proxyStream, "Cookie", hval);
     }
     httpRemoveHeader(proxyStream, "Content-Length");
 
-    /*
-        Replace client-supplied forwarding headers. Append the peer to X-Forwarded-For; only the last hop is
-        trustworthy.
-     */
-    httpRemoveHeader(proxyStream, "Forwarded");
-    httpRemoveHeader(proxyStream, "X-Canonical");
-    httpRemoveHeader(proxyStream, "X-Forwarded-Host");
-    httpRemoveHeader(proxyStream, "X-Hostname");
+    // Replace client-supplied forwarding headers. Append the peer to X-Forwarded-For: only the last hop is trusted.
+    for (cp = clientForwardingHeaders; *cp; cp++) {
+        httpRemoveHeader(proxyStream, *cp);
+    }
     if ((hval = httpGetTxHeader(proxyStream, "X-Forwarded-For")) != 0) {
         httpSetHeader(proxyStream, "X-Forwarded-For", "%s, %s", hval, stream->net->ip);
     } else {
@@ -8508,32 +9803,6 @@ static void transferClientHeaders(HttpStream *stream, HttpStream *proxyStream)
     }
 }
 
-static void forwardCookies(HttpStream *proxyStream, cchar *cookies, cchar *name)
-{
-    MprBuf *buf;
-    char   *cookie, *tok;
-    ssize  len;
-
-    if (!cookies) {
-        return;
-    }
-    buf = mprCreateBuf(0, 0);
-    len = slen(name);
-    for (cookie = stok(sclone(cookies), ";", &tok); cookie; cookie = stok(NULL, ";", &tok)) {
-        cookie = strim(cookie, " \t", MPR_TRIM_BOTH);
-        if (*cookie == '\0' || (sncmp(cookie, name, len) == 0 && cookie[len] == '=')) {
-            continue;
-        }
-        if (mprGetBufLength(buf) > 0) {
-            mprPutStringToBuf(buf, "; ");
-        }
-        mprPutStringToBuf(buf, cookie);
-    }
-    if (mprGetBufLength(buf) > 0) {
-        httpSetHeaderString(proxyStream, "Cookie", mprBufToString(buf));
-    }
-}
-
 /************************************************ ProxyApp
  ***************************************************************/
 /*
@@ -8549,6 +9818,7 @@ static ProxyApp *allocProxyApp(Proxy *proxy)
     app->trace = proxy->trace;
     app->requests = mprCreateList(0, 0);
     app->networks = mprCreateList(0, 0);
+    app->parking = mprCreateList(0, 0);
     app->nextID = 1;
     app->seqno = nextSeqno++;
     return app;
@@ -8567,17 +9837,52 @@ static void closeAppNetworks(ProxyApp *app)
 }
 
 
-static void releaseAppNetworks(ProxyApp *app)
+/*
+    Pool an idle backend network. Called with lock(proxy). An idle handler retires the network if the backend closes
+    it. A request re-checks a pooled network before use as the handler may not have run.
+ */
+static void parkProxyNetwork(ProxyApp *app, HttpNet *net)
 {
-    HttpNet *net;
-    int     next;
-
-    for (ITERATE_ITEMS(app->networks, net, next)) {
-        //  Reassign to use the MPR dispatcher and not any associated stream dispatcher
-        net->dispatcher = 0;
-        //  Listen for disconnection events
-        httpEnableNetEvents(net);
+    if (net->sock) {
+        mprRemoveSocketHandler(net->sock);
     }
+    // Pending output could reach the next owner of a pooled connection
+    if (net->destroyed || !net->sock || (net->sock->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED)) ||
+            net->socketq->count > 0 || net->ioCount > 0 || mprSocketHasBufferedWrite(net->sock)) {
+        httpDestroyNet(net);
+        return;
+    }
+    mprAddSocketHandler(net->sock, MPR_READABLE, NULL, proxyIdleIO, net, 0);
+    mprPushItem(app->networks, net);
+}
+
+
+// An idle network has nothing to read: readable means the backend closed it
+static void proxyIdleIO(HttpNet *net, MprEvent *event)
+{
+    ProxyApp *app;
+
+    app = net->data;
+    lock(app->proxy);
+    if (mprRemoveItem(app->networks, net) >= 0) {
+        httpDestroyNet(net);
+    }
+    unlock(app->proxy);
+}
+
+
+//  Test that a pooled network is still open and has no unsolicited bytes from the backend
+static bool isIdleNetAlive(HttpNet *net)
+{
+    char  byte;
+    ssize rc;
+
+    if (net->destroyed || !net->sock ||
+        net->sock->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED | MPR_SOCKET_BUFFERED_READ)) {
+        return 0;
+    }
+    rc = recv(net->sock->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
 
@@ -8585,6 +9890,7 @@ static void manageProxyApp(ProxyApp *app, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
         mprMark(app->networks);
+        mprMark(app->parking);
         mprMark(app->proxy);
         mprMark(app->requests);
         mprMark(app->signal);
@@ -8593,100 +9899,77 @@ static void manageProxyApp(ProxyApp *app, int flags)
 }
 
 
-static ProxyApp *getProxyApp(Proxy *proxy, HttpStream *stream)
+static ProxyApp *acquireProxyApp(Proxy *proxy, HttpStream *stream, bool *failed)
 {
     ProxyApp *app, *bestApp;
-    MprTicks timeout;
-    int      bestCount, count, next;
+    int      bestCount, next;
 
-    timeout = mprGetTicks() +  PROXY_WAIT_TIMEOUT;
-    app = NULL;
-
-    lock(proxy);
     /*
-        Locate a ProxyApp to serve the request. Use an idle proxy app first. If none available, start a new proxy app
-        if under the limits. Otherwise, wait for one to become available.
+        Locate a ProxyApp to serve the request. Use an idle app first, else start a new app if under the limits, else
+        use the lightest loaded app with spare multiplex capacity. Returns null if none is available or starting
+        failed, in which case failed is set.
      */
-    while (!app && mprGetTicks() < timeout) {
-        for (ITERATE_ITEMS(proxy->idleApps, app, next)) {
-            if (app->destroy || app->destroyed) {
-                continue;
-            }
-            mprRemoveItemAtPos(proxy->idleApps, next - 1);
-            mprAddItem(proxy->apps, app);
-            break;
+    for (ITERATE_ITEMS(proxy->idleApps, app, next)) {
+        if (app->destroy || app->destroyed) {
+            continue;
         }
-        if (!app) {
-            if (mprGetListLength(proxy->apps) < proxy->maxApps) {
-                if ((app = startProxyApp(proxy, stream)) != 0) {
-                    mprAddItem(proxy->apps, app);
-                }
-                break;
-
+        mprRemoveItemAtPos(proxy->idleApps, next - 1);
+        mprAddItem(proxy->apps, app);
+        break;
+    }
+    if (!app) {
+        if (mprGetListLength(proxy->apps) < proxy->maxApps) {
+            if ((app = startProxyApp(proxy, stream)) != 0) {
+                mprAddItem(proxy->apps, app);
             } else {
-                /*
-                    Pick lightest load
-                 */
-                bestApp = 0;
-                bestCount = MAXINT;
-                for (ITERATE_ITEMS(proxy->apps, app, next)) {
-                    if (app->destroy || app->destroyed) {
-                        continue;
-                    }
-                    count = mprGetListLength(app->requests);
-                    if (count < proxy->multiplex) {
-                        if (count < bestCount) {
-                            bestApp = app;
-                            bestCount = count;
-                        }
-                    }
-                }
-                if (bestApp) {
-                    app = bestApp;
-                    break;
-                }
-                unlock(proxy);
-                mprYield(MPR_YIELD_STICKY);
-
-                mprWaitForCond(proxy->cond, TPS);
-
-                mprResetYield();
-                lock(proxy);
-                mprLog("proxy", 0, "Waiting for Proxy app to become available, running %d", mprGetListLength(
-                           proxy->apps));
+                *failed = 1;
             }
+        } else {
+            // Reserve the app during selection as connection and registration happen after unlocking
+            bestApp = 0;
+            bestCount = MAXINT;
+            for (ITERATE_ITEMS(proxy->apps, app, next)) {
+                if (!app->destroy && !app->destroyed && app->inUse < proxy->multiplex && app->inUse < bestCount) {
+                    bestApp = app;
+                    bestCount = app->inUse;
+                }
+            }
+            app = bestApp;
         }
     }
     if (app) {
         app->lastActive = mprGetTicks();
         app->inUse++;
-    } else {
-        mprLog("proxy", 0, "Cannot acquire available proxy, running %d", mprGetListLength(proxy->apps));
     }
-    unlock(proxy);
     return app;
 }
 
-
-static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher)
+static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher, bool *retry)
 {
-    HttpNet  *net;
-    Proxy    *proxy;
-    MprTicks timeout;
-    int      connected, backoff, level, protocol;
+    HttpNet *net;
+    Proxy   *proxy;
+    int     level, protocol;
 
     proxy = app->proxy;
+    *retry = 0;
 
+    lock(proxy);
     while ((net = mprPopItem(app->networks)) != 0) {
-        if (net->destroyed) {
+        if (net->sock) {
+            mprRemoveSocketHandler(net->sock);
+        }
+        if (!isIdleNetAlive(net)) {
+            httpDestroyNet(net);
             continue;
         }
-        //  Switch to the client dispatcher to serialize requests (no locking yea!)
+        // Switch to the client dispatcher to serialize the request's events on both networks
         assert(!(dispatcher->flags & MPR_DISPATCHER_DESTROYED));
         net->dispatcher = dispatcher;
         net->sharedDispatcher = 1;
+        unlock(proxy);
         return net;
     }
+    unlock(proxy);
 
     protocol = proxy->protocol;
     if (protocol >= 2 && !proxy->ssl) {
@@ -8707,42 +9990,22 @@ static HttpNet *getProxyNetwork(ProxyApp *app, MprDispatcher *dispatcher)
 
     httpSetNetCallback(net, proxyNetCallback);
 
-    timeout = mprGetTicks() + PROXY_CONNECT_TIMEOUT;
-    connected = 0;
-    backoff = 1;
-
     mprAddRoot(net);
-
-    while (1) {
-        if (httpConnectNet(net, proxy->ip, proxy->port, proxy->ssl) == 0) {
-            connected = 1;
-            mprLog("proxy", 2, "Proxy connected to %s:%d", proxy->ip, proxy->port);
-            break;
-        }
-        net->eof = net->error = 0;
-        if (mprGetTicks() >= timeout) {
-            break;
-        }
-        //  WARNING: yields
-        mprSleep(backoff);
-        backoff = backoff * 2;
-        if (backoff > 50) {
-            mprLog("proxy", 2, "Proxy retry connect to %s:%d", proxy->ip, proxy->port);
-            if (backoff > 2000) {
-                backoff = 2000;
-            }
-        }
+    if (httpConnectNet(net, proxy->ip, proxy->port, proxy->ssl) == 0) {
+        mprLog("proxy", 2, "Proxy connected to %s:%d", proxy->ip, proxy->port);
+        mprRemoveRoot(net);
+        return net;
     }
     mprRemoveRoot(net);
+    httpDestroyNet(net);
 
-    if (!connected) {
+    //  Wait only for a launched backend that is starting
+    *retry = proxy->launch && !app->destroyed;
+    if (!*retry) {
         mprLog("proxy error", 0, "Cannot connect to proxy %s at %s:%d", proxy->name, proxy->ip, proxy->port);
-        httpDestroyNet(net);
-        net = 0;
     }
-    return net;
+    return 0;
 }
-
 
 /*
     Start a new Proxy app process. Called with lock(proxy)
@@ -8810,6 +10073,7 @@ static void proxyDeath(ProxyApp *app, MprSignal *sp)
         if (mprLookupItem(app->proxy->idleApps, app) >= 0) {
             mprRemoveItem(app->proxy->idleApps, app);
         }
+        mprRemoveItem(app->proxy->stopping, app);
         app->destroyed = 1;
         app->pid = 0;
 
@@ -8819,19 +10083,12 @@ static void proxyDeath(ProxyApp *app, MprSignal *sp)
         for (ITERATE_ITEMS(app->requests, req, next)) {
             mprCreateLocalEvent(req->stream->dispatcher, "proxy-reap", 0, proxyAbortRequest, req, 0);
         }
-        for (ITERATE_ITEMS(app->networks, net, next)) {
-            mprCreateLocalEvent(net->dispatcher, "net-reap", 0, proxyDestroyNet, net, 0);
+        // Pooled networks belong to no request, so retire them here under the lock
+        while ((net = mprGetFirstItem(app->networks)) != 0) {
+            proxyIdleIO(net, NULL);
         }
     }
     unlock(proxy);
-}
-
-
-static void proxyDestroyNet(HttpNet *net)
-{
-    if (net && !net->destroyed) {
-        httpDestroyNet(net);
-    }
 }
 
 
@@ -8843,7 +10100,7 @@ static void proxyAbortRequest(ProxyRequest *req)
     HttpStream *stream;
 
     if (mprLookupItem(req->app->requests, req) < 0) {
-        //  Closed before a reap event ran, so the stream may now serve another request
+        // Closed before a reap event ran, so the stream may now serve another request
         return;
     }
     stream = req->stream;
@@ -8858,16 +10115,31 @@ static void proxyAbortRequest(ProxyRequest *req)
 
 
 /*
-    Kill the Proxy app due to error or maxRequests limit being exceeded
+    Kill the Proxy app due to error or maxRequests limit being exceeded. An app that ignores SIGTERM is sent SIGKILL
+    after the grace period.
  */
 static void killProxyApp(ProxyApp *app)
 {
     lock(app->proxy);
-    if (app->pid) {
+    if (app->pid && !app->terminated) {
         httpLog(app->trace, "proxy", "context", "msg:Kill Proxy process, pid:%d", app->pid);
-        if (app->pid) {
-            kill(app->pid, SIGTERM);
-        }
+        kill(app->pid, SIGTERM);
+        app->destroyed = 1;
+        app->terminated = 1;
+        mprAddItem(app->proxy->stopping, app);
+        mprCreateEvent(NULL, "proxy-kill", PROXY_STOP_GRACE, killStuckProxyApp, app, MPR_EVENT_QUICK);
+    }
+    unlock(app->proxy);
+}
+
+
+// The app has not been reaped since it was sent SIGTERM
+static void killStuckProxyApp(ProxyApp *app, MprEvent *event)
+{
+    lock(app->proxy);
+    if (app->pid > 0) {
+        httpLog(app->trace, "proxy", "error", "msg:Proxy process ignored SIGTERM, pid:%d", app->pid);
+        kill(app->pid, SIGKILL);
     }
     unlock(app->proxy);
 }
@@ -8875,23 +10147,16 @@ static void killProxyApp(ProxyApp *app)
 /************************************************ ProxyRequest
  ***********************************************************/
 
-static ProxyRequest *allocProxyRequest(ProxyApp *app, HttpNet *proxyNet, HttpStream *stream)
+static ProxyRequest *allocProxyRequest(Proxy *proxy, HttpStream *stream)
 {
     ProxyRequest *req;
 
     req = mprAllocObj(ProxyRequest, manageProxyRequest);
     req->stream = stream;
-    req->trace = app->trace;
-    req->proxy = app->proxy;
-    req->app = app;
-    req->proxyNet = proxyNet;
-    if ((req->proxyStream = proxyCreateStream(req)) == 0) {
-        return 0;
-    }
-    mprAddItem(app->requests, req);
+    req->trace = proxy->trace;
+    req->proxy = proxy;
     return req;
 }
-
 
 static HttpStream *proxyCreateStream(ProxyRequest *req)
 {
@@ -8911,10 +10176,7 @@ static HttpStream *proxyCreateStream(ProxyRequest *req)
     httpSetNetCallback(stream->net, proxyIO);
     httpCreatePipeline(proxyStream);
     proxyStream->readq->service = proxyStreamIncoming;
-    /*
-        Give the proxy write queue a service routine so request body data is counted there rather than passed
-        straight through. Without a count there is nothing to measure the proxy's backlog against.
-     */
+    // Give the proxy write queue a service routine so request body data is counted there, to measure the backlog.
     proxyStream->writeq->service = proxyStreamOutgoing;
 
     proxyStream->trace = proxy->trace;
@@ -8946,6 +10208,10 @@ static void manageProxyRequest(ProxyRequest *req, int flags)
         mprMark(req->proxyStream);
         mprMark(req->stream);
         mprMark(req->trace);
+        mprMark(req->timer);
+        mprMark(req->event);
+        mprMark(req->early);
+        mprMark(req->readq);
     }
 }
 
@@ -8956,14 +10222,22 @@ static void manageProxyRequest(ProxyRequest *req, int flags)
  */
 static int proxyConfigDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (state->enabled && state->route == state->host->defaultRoute) {
+        mprLog("error appweb config", 0, "<ProxyConfig> is valid only inside a <Route>. At line %d in %s",
+               state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     state = maPushState(state);
+    state->block = sclone(key + 1);
     /*
-        Every SSLxxx directive in this block configures the outbound connection to the backend, not
-        this server's listener. checkSsl() cannot tell the difference on its own, so mark the scope.
+        Every SSLxxx directive in this block configures the outbound connection to the backend, not this server's
+        listener, so mark the scope.
      */
     state->flags |= MA_PARSE_PROXY_CLIENT;
     if (state->enabled) {
         state->route = httpCreateInheritedRoute(state->route);
+        /* The inherited SSL object is the listener's. The block builds its own client object. */
+        state->route->ssl = NULL;
     }
     return 0;
 }
@@ -8975,14 +10249,15 @@ static int proxyCloseConfigDirective(MaState *state, cchar *key, cchar *value)
 {
     Proxy *proxy;
 
-    /*
-        The Proxy belongs to the route enclosing this block, not to the inherited route the block created.
-     */
+    if (maCheckBlockClose(state, key) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    // The Proxy belongs to the route enclosing this block, not to the inherited route the block created
     proxy = getProxy(state->prev->route);
     if (state->route != state->prev->route) {
         /*
-            Extract SSL and limit configuration. The block's SSL object wins over anything ProxyConnect
-            defaulted,  so re-apply the ALPN it asked for rather than losing it here.
+            Extract SSL and limit configuration. The block's SSL object wins over ProxyConnect defaults, so re-apply
+            the ALPN it asked for.
          */
         if (state->route->ssl) {
             proxy->ssl = state->route->ssl;
@@ -9026,11 +10301,16 @@ static int proxyConnectDirective(MaState *state, cchar *key, cchar *value)
                 proxy->ssl = 0;
 
             } else if (smatch(option, "http2")) {
+#if ME_HTTP_HTTP2
                 proxy->protocol = 2;
                 if (!proxy->ssl) {
                     proxy->ssl = mprCreateSsl(0);
                 }
                 mprSetSslAlpn(proxy->ssl, "h2");
+#else
+                mprLog("proxy error", 0, "ProxyConnect http2: HTTP/2 is not enabled in this build");
+                return MPR_ERR_BAD_STATE;
+#endif
 
             } else if (smatch(option, "launch")) {
                 proxy->launch = sclone(httpExpandRouteVars(state->route, ovalue));
@@ -9063,13 +10343,18 @@ static int proxyConnectDirective(MaState *state, cchar *key, cchar *value)
                 if (proxy->proxyTimeout < (30 * TPS)) {
                     proxy->proxyTimeout = 30 * TPS;
                 }
+
+            } else if (smatch(option, "wait")) {
+                proxy->waitTimeout = httpGetTicks(ovalue);
+                if (proxy->waitTimeout < TPS) {
+                    proxy->waitTimeout = TPS;
+                }
             } else {
                 mprLog("proxy error", 0, "Unknown Proxy option %s", option);
                 return MPR_ERR_BAD_SYNTAX;
             }
         }
     }
-    state->route->ssl = proxy->ssl;
 
     /*
         Pre-test the endpoint
@@ -9217,11 +10502,8 @@ PUBLIC int httpTestInit(Http *http, MprModule *module)
 /*
     testBenchHandler.c - Test handler for benchmark suite
 
-    Provides minimal action handlers for performance benchmarking and for the session tests, which
-    need a live server-issued session id obtained without authenticating.
-
-    Gated on ME_COM_TEST, the switch that means "build the test modules", the same one testHandler.c
-    uses. A production build turns these off with ME_COM_TEST=0.
+    Provides minimal action handlers for performance benchmarking and for obtaining a live server-issued session id
+    without authenticating. Gated on ME_COM_TEST, which a production build sets to 0.
 
     Copyright (c) All Rights Reserved. See copyright notice at the bottom of the file.
  */
@@ -9286,16 +10568,9 @@ static void testBenchUpload(HttpStream *stream)
 
 
 /*
-    Report what the upload filter staged, so an upload can be verified behind a handler that is not
-    a gateway.
-
-    Prints one line per staged file from rx->files, the filter's own record, then every request
-    parameter, which is where the filter's FILE_SIZE_<name> and FILE_CLIENT_FILENAME_<name> land.
-    A test can assert the two agree. The FILE_<n>_* spelling is not among them: httpCreateCGIParams
-    synthesises those for a gateway, so they appear on the CGI and FastCGI routes and not here.
-
-    ITERATE_ITEMS leaves index advanced past the item it yielded, so index is the 1-based file
-    number, the same convention var.c uses for FILE_<n>_*.
+    Report what the upload filter staged: one line per staged file from rx->files, then every request parameter,
+    where FILE_SIZE_<name> and FILE_CLIENT_FILENAME_<name> land. The FILE_<n>_* names are synthesized only for
+    gateways. ITERATE_ITEMS leaves index advanced past the item, so index is the 1-based file number.
  */
 static void uploadReportAction(HttpStream *stream)
 {
@@ -9322,9 +10597,7 @@ static void uploadReportAction(HttpStream *stream)
 }
 
 
-/*
-    Read the parameter name from a header so the test does not depend on parameter parsing.
- */
+// Read the parameter name from a header so the handler does not depend on parameter parsing.
 static void paramAction(HttpStream *stream)
 {
     cchar *name, *value;
@@ -9339,15 +10612,10 @@ static void paramAction(HttpStream *stream)
 
 
 /*
-    Write "size" bytes of a repeating printable pattern, for the response flow-control tests.
+    Write "size" bytes of a repeating printable pattern for response flow-control checks.
 
-    HTTP_BLOCK must not be relaxed to a buffering write. An action runs on a worker thread, so
-    blocking is legitimate, and only a blocking write stops when the write queue fills and resumes
-    when it drains. A buffered write queues the whole body regardless of backpressure, so a
-    slow-reader test built on it would pass against a server with flow control removed.
-
-    The size is clamped: unclamped it would be an unauthenticated memory-exhaustion endpoint in
-    every ME_COM_TEST build.
+    Use a blocking write: only it stops when the write queue fills and resumes when it drains, whereas a buffered
+    write queues the whole body regardless of backpressure. The size is clamped to bound memory use.
  */
 static void streamAction(HttpStream *stream)
 {
@@ -9364,11 +10632,7 @@ static void streamAction(HttpStream *stream)
     if (size > STREAM_MAX) {
         size = STREAM_MAX;
     }
-    /*
-        A 50-digit line plus a newline, so a test can check structure at the tail as well as the
-        total. A defect that drops a window mid-body leaves the total wrong; one that duplicates a
-        window leaves the structure wrong. Neither check alone catches both.
-     */
+    // A 50-digit line plus a newline, so both the total and the structure at the tail can be checked
     for (i = 0; i < STREAM_CHUNK; i++) {
         pattern[i] = (char) (((i + 1) % 51 == 0) ? '\n' : ('0' + (i % 10)));
     }
@@ -9419,15 +10683,11 @@ static void sessionTestAction(HttpStream *stream)
 /*
     Stream-notifier leak probe.
 
-    A handler that installs a stream notifier owns it for one request. On a keep-alive connection
-    the stream is reset and reused, so a notifier left installed runs for a request served by a
-    different handler, and reads that handler's queueData as its own private type. The proxy
-    handler installs one, so the pairing is reachable in an ordinary configuration.
+    A notifier is owned by one request. On keep-alive the stream is reused, so a notifier left installed would run
+    for a request served by a different handler.
 
-    /action/notifier-probe installs a notifier that counts every firing not belonging to its own
-    request; /action/notifier-leaks reports the count. Zero is the invariant. The route is unique to
-    the probe, so rx->uri identifies a firing exactly; a firing after the reset sees a fresh rx with
-    no uri, which is likewise not the probe's own.
+    /action/notifier-probe installs a notifier that counts every firing not belonging to its own request, as
+    identified by rx->uri. /action/notifier-leaks reports the count, which must be zero.
  */
 static volatile int notifierLeakCount;
 
@@ -9534,9 +10794,8 @@ PUBLIC int httpTestBenchInit(Http *http, MprModule *module)
     httpDefineAction("/action/sessionXsrfTest", sessionTestAction);
 
     /*
-        Scenario-test fixtures. actionHandler dispatches on an exact rx->pathInfo match, so each
-        needs its own entry; a prefix will not do. /wsecho reuses testBenchWs rather than adding a
-        second echo.
+        Scenario fixtures. actionHandler dispatches on an exact rx->pathInfo match, so each needs its own entry.
+        /wsecho reuses testBenchWs.
      */
     httpDefineAction("/action/stream", streamAction);
     httpDefineAction("/action/upload", uploadReportAction);

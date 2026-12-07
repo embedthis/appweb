@@ -74,14 +74,12 @@ teq(added.length, 1)
 teq(Bun.file(resolve(KEEP, added[0])).size, BODY.length)
 
 /*
-    fastHandler. -p prints the posted body, which is the filter's urlencoded replay: seeing
-    "field=handler-matrix" rather than a multipart boundary is what proves the filter ran in front of
-    the gateway.
+    fastHandler. The program decodes the posted body, which is the filter's urlencoded replay: seeing
+    "field=handler-matrix" and a urlencoded CONTENT_TYPE rather than a multipart boundary is what proves
+    the filter ran in front of the gateway.
 
-    The environment is asserted NOT to carry the file variables. That is a real property of FastCGI
-    and not a defect to be fixed here -- params precede the body on the wire -- but it is exactly the
-    kind of thing that gets "corrected" by someone who has only ever seen the CGI case, so it is
-    pinned with its reason.
+    An upload is held until it has all arrived before the app is acquired and the params are sent, so
+    the environment describes the form the filter forwards, file variables included, as it does for CGI.
  */
 if (!HAS_FAST) {
     tskip('fastHandler case skipped: ' + NO_FAST)
@@ -90,8 +88,8 @@ if (!HAS_FAST) {
     let fast = await upload('/fast-upload/fastProgram?SWITCHES=-e+-p', parts('fast.dat'), {marker: '</HTML>'})
     teq(fast.status, 200)
     ttrue(fast.text.includes('field=handler-matrix'))
-    ttrue(!fast.text.includes('multipart/form-data', fast.text.indexOf('Post Data')))
-    ttrue(!fast.text.includes('FILE_1_SIZE'))
+    ttrue(fast.text.includes('<P>CONTENT_TYPE=application/x-www-form-urlencoded</P>'))
+    ttrue(fast.text.includes('FILE_1_SIZE=' + BODY.length))
     after = staged()
     teq(after.length, before.length + 1)
     added = after.filter(f => !before.includes(f))

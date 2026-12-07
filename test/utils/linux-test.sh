@@ -58,6 +58,9 @@ rsync -a --delete --delete-excluded \
     --exclude '/doc/*' \
     --include '/paks/*/doc/' \
     --include '/paks/*/doc/api/***' \
+    --include '/paks/*/doc/contents/' \
+    --include '/paks/*/doc/contents/man/***' \
+    --exclude '/paks/*/doc/contents/*' \
     --exclude '/paks/*/doc/*' \
     --exclude 'doc' \
     /src/ /work/ || exit 255

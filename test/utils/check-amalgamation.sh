@@ -56,11 +56,31 @@ check paks/mpr/dist/mprLib.c    src/mpr/mprLib.c
 check paks/mpr/dist/mpr.h       src/mpr/mpr.h
 check paks/osdep/dist/osdep.h   src/osdep/osdep.h
 check paks/watchdog/dist/watchdog.c src/watchdog/watchdog.c
+check paks/makerom/dist/makerom.c   src/makerom/makerom.c
+
+#   The licence and readme each pak writes beside its code ship in the archive too
+for f in LICENSE.md README.md; do
+    check paks/http/dist/$f src/http/$f
+    check paks/mpr/dist/$f src/mpr/$f
+    check paks/osdep/dist/$f src/osdep/$f
+    check paks/watchdog/dist/$f src/watchdog/$f
+done
+
+#   The certs pak replaces these on every sync and never the keys and certificates, which a product keeps as its own
+for f in Makefile README.md aws.crt openssl.conf roots.crt roots-min.crt ec.ans self.ans test.ans; do
+    check paks/certs/dist/$f certs/$f
+done
 
 #   The shipped API reference for each vendored header comes from the pak that owns the header
 check paks/http/doc/api/http.html   doc/api/http.html
 check paks/mpr/doc/api/mpr.html     doc/api/mpr.html
 check paks/osdep/doc/api/osdep.html doc/api/osdep.html
+
+#   The man pages for the vendored programs come from the pak that owns the program
+for ext in 1 txt html; do
+    check paks/watchdog/doc/contents/man/watchdog.$ext doc/man/watchdog.$ext
+    check paks/http/doc/contents/man/http.$ext doc/man/http.$ext
+done
 
 #   A run that checked nothing must not report success
 if [ "$checked" -eq 0 ]; then

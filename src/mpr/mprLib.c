@@ -1110,6 +1110,10 @@ PUBLIC void *mprGetKey(cchar *key)
 
 #include    "mpr.h"
 
+#if FREEBSD
+    #include    <sys/user.h>
+#endif
+
 #if ME_WIN_LIKE
 /*
     For GetProcessMemoryInfo in mprGetMem. Not in osdep.h, which is shared with products that do not need it.
@@ -2253,9 +2257,7 @@ PUBLIC void mprYield(int flags)
                 break;
             }
             /*
-                WARNING: this wait above may return without tp->yielded having been cleared.
-                This can happen because the cond may have already been triggered by a
-                previous sticky yield. i.e. it did not wait.
+                The wait above may return without tp->yielded cleared if the cond was already triggered.
              */
             tp->yielded = 0;
         }
@@ -3215,7 +3217,7 @@ PUBLIC void *mprSetAllocName(void *ptr, cchar *name)
         }
         index = shash(name, strlen(name)) % MPR_TRACK_HASH;
         lp = &heap->stats.locations[index];
-        for (np = lp->names; np <= &lp->names[MPR_TRACK_NAMES]; np++) {
+        for (np = lp->names; np < &lp->names[MPR_TRACK_NAMES]; np++) {
             n = *np;
             if (n == 0 || n == name || strcmp(n, name) == 0) {
                 break;
@@ -3518,8 +3520,9 @@ PUBLIC MprMemStats *mprGetMemStats()
 
 /*
     Return the amount of memory currently in use. This routine may open files and thus is not very quick on some
-    platforms. On FREEBDS it returns the peak resident set size using getrusage. On Windows it returns the process
-    working set. If a suitable O/S API is not available, the amount of heap memory allocated by the MPR is returned.
+    platforms. On Unix it returns the current resident set size and on Windows the process working set. If a suitable
+    O/S API is not available, the amount of heap memory allocated by the MPR is returned. It never returns a peak
+    measure such as getrusage ru_maxrss, which would hold mprIsMemoryOverLimit true after memory is reclaimed.
  */
 PUBLIC size_t mprGetMem()
 {
@@ -3546,21 +3549,21 @@ PUBLIC size_t mprGetMem()
             size = stoi(cp) * memStats.pageSize;
         }
     }
-    if (size == 0) {
-        struct rusage rusage;
-        getrusage(RUSAGE_SELF, &rusage);
-        size = rusage.ru_maxrss * 1024;
-    }
 #elif MACOSX
     struct task_basic_info info;
     mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t) &info, &count) == KERN_SUCCESS) {
         size = info.resident_size;
     }
-#elif ME_BSD_LIKE
-    struct rusage rusage;
-    getrusage(RUSAGE_SELF, &rusage);
-    size = (size_t) rusage.ru_maxrss * 1024;
+#elif FREEBSD
+    struct kinfo_proc info;
+    size_t            len;
+    int               mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int) getpid() };
+
+    len = sizeof(info);
+    if (sysctl(mib, 4, &info, &len, NULL, 0) == 0 && len == sizeof(info)) {
+        size = (size_t) info.ki_rssize * memStats.pageSize;
+    }
 #elif ME_WIN_LIKE
     PROCESS_MEMORY_COUNTERS info;
     if (GetProcessMemoryInfo(GetCurrentProcess(), &info, sizeof(info))) {
@@ -3763,9 +3766,8 @@ PUBLIC void mprSetMemPolicy(int policy)
 
 
 /*
-    Test if memory use has reached the configured maximum. The default maxHeap is (size_t) -1, so this is
-    false unless a limit has been set. The allocator cannot refuse an allocation because callers do not
-    check for a null return, so servers enforce the limit by shedding load via mprShouldDenyNewRequests.
+    Test if memory use has reached the configured maximum. False unless a limit has been set. Servers enforce the
+    limit by shedding load via mprShouldDenyNewRequests.
  */
 PUBLIC bool mprIsMemoryOverLimit(void)
 {
@@ -5374,28 +5376,24 @@ PUBLIC int mprExpireCacheItem(MprCache *cache, cchar *key, MprTicks expires)
 
 
 /*
-    Evict the least recently accessed item accepted by the filter. An expired item is removed in preference.
+    Evict the least recently accessed item accepted by the filter, other than keep. An expired item is removed in
+    preference. The cache must be locked.
  */
-PUBLIC bool mprEvictCache(MprCache *cache, MprCacheFilter filter, void *arg)
+static bool evictItem(MprCache *cache, MprCacheFilter filter, void *arg, CacheItem *keep)
 {
     CacheItem *item, *oldest;
     MprKey    *kp;
     MprTicks  now;
 
-    assert(cache);
-
-    if (cache->shared) {
-        cache = cache->shared;
-        assert(cache == shared);
-    }
     now = mprGetTicks();
     oldest = 0;
-    lock(cache);
     for (kp = 0; (kp = mprGetNextKey(cache->store, kp)) != 0; ) {
         item = (CacheItem*) kp->data;
+        if (item == keep) {
+            continue;
+        }
         if (item->expires && item->expires <= now) {
             removeItem(cache, item);
-            unlock(cache);
             return 1;
         }
         if (filter && !(filter) (cache, item->key, item->data, arg)) {
@@ -5409,8 +5407,38 @@ PUBLIC bool mprEvictCache(MprCache *cache, MprCacheFilter filter, void *arg)
         mprDebug("debug mpr cache", 3, "Evict key %s", oldest->key);
         removeItem(cache, oldest);
     }
-    unlock(cache);
     return oldest != 0;
+}
+
+
+PUBLIC bool mprEvictCache(MprCache *cache, MprCacheFilter filter, void *arg)
+{
+    bool evicted;
+
+    assert(cache);
+
+    if (cache->shared) {
+        cache = cache->shared;
+        assert(cache == shared);
+    }
+    lock(cache);
+    evicted = evictItem(cache, filter, arg, NULL);
+    unlock(cache);
+    return evicted;
+}
+
+
+/*
+    Hold the cache to its key and memory limits as each item is written. The written item is kept even if it alone
+    exceeds the memory limit. The cache must be locked.
+ */
+static void enforceLimits(MprCache *cache, CacheItem *keep)
+{
+    while (mprGetHashLength(cache->store) > cache->maxKeys || cache->usedMem > cache->maxMem) {
+        if (!evictItem(cache, NULL, NULL, keep)) {
+            break;
+        }
+    }
 }
 
 
@@ -5450,6 +5478,7 @@ PUBLIC int64 mprIncCache(MprCache *cache, cchar *key, int64 amount)
     item->version++;
     item->lastAccessed = mprGetTicks();
     item->expires = item->lastAccessed + item->lifespan;
+    enforceLimits(cache, item);
     unlock(cache);
     return value;
 }
@@ -5676,6 +5705,7 @@ PUBLIC ssize mprWriteCache(MprCache *cache, cchar *key, cchar *value, MprTime mo
     item->version++;
     len = slen(item->key) + slen(item->data);
     cache->usedMem += (len - oldLen);
+    enforceLimits(cache, item);
 
     if (cache->timer == 0) {
         cache->timer = mprCreateTimerEvent(MPR->dispatcher, "localCacheTimer", cache->resolution, pruneCache, cache,
@@ -5908,14 +5938,17 @@ static int makeChannel(MprCmd *cmd, int index);
 static int makeCmdIO(MprCmd *cmd);
 static void manageCmdService(MprCmdService *cmd, int flags);
 static void manageCmd(MprCmd *cmd, int flags);
-static void prepWinCommand(MprCmd *cmd);
+static int prepWinCommand(MprCmd *cmd);
 static void prepWinProgram(MprCmd *cmd);
+static bool collectExitStatus(MprCmd *cmd);
 static bool reapCmd(MprCmd *cmd);
 static void resetCmd(MprCmd *cmd, bool finalizing);
 static int startProcess(MprCmd *cmd);
 #if ME_WIN_LIKE
 static bool isBatchProgram(cchar *path);
 static bool isBatchSafeArg(cchar *arg);
+static HANDLE makeKillOnCloseJob(void);
+static void closeJob(MprCmd *cmd);
 #endif
 static void stdinCallback(MprCmd *cmd, MprEvent *event);
 static void stdoutCallback(MprCmd *cmd, MprEvent *event);
@@ -6087,9 +6120,14 @@ static void resetCmd(MprCmd *cmd, bool finalizing)
         if (files[i].name) {
             DEV_HDR *dev;
             cchar   *tail;
-            if ((dev = iosDevFind(files[i].name, &tail)) != NULL) {
+            /*
+                iosDevFind falls back to the default device, so delete only an exact match and forget the name.
+             */
+            if ((dev = iosDevFind(files[i].name, &tail)) != NULL && *tail == '\0' && dev->name &&
+                strcmp(dev->name, files[i].name) == 0) {
                 iosDevDelete(dev);
             }
+            files[i].name = 0;
         }
 #endif
     }
@@ -6120,8 +6158,12 @@ static void resetCmd(MprCmd *cmd, bool finalizing)
         } while (mprGetRemainingTicks(mark, timeout) > 0);
     }
     if (mprIsCmdRunning(cmd)) {
-        mprLog("error cmd", 0, "Could not reap command pid %d", cmd->pid);
+        mprLog("error cmd", 0, "Could not reap command pid %lld", (int64) (intptr_t) cmd->pid);
     }
+#if ME_WIN_LIKE
+    //  Closing the job kills any process of a command that could not be reaped
+    closeJob(cmd);
+#endif
     if (cmd->signal) {
         mprRemoveSignalHandler(cmd->signal);
         cmd->signal = 0;
@@ -6237,8 +6279,8 @@ PUBLIC int mprRunCmd(MprCmd *cmd, cchar *command, cchar **envp, cchar *in, char 
     }
     cmd->makeArgv = argv;
     /*
-        The string-command API takes a command line, so a .cmd/.bat target is in contract. mprRunCmdV
-        callers do not get the shell fallback: there the program name can come from a request.
+        The string-command API allows a .cmd/.bat target. mprRunCmdV callers do not get the shell fallback because
+        the program name can come from a request.
      */
     flags |= MPR_CMD_ALLOW_SHELL;
     return mprRunCmdV(cmd, argc, argv, envp, in, out, err, timeout, flags);
@@ -6249,7 +6291,7 @@ PUBLIC int mprRunCmd(MprCmd *cmd, cchar *command, cchar **envp, cchar *in, char 
     This routine runs a command and waits for its completion. Stdoutput and Stderr are returned in *out and *err
     respectively. The command returns the exit status of the command.
     Valid flags are:
-        MPR_CMD_NEW_SESSION     Create a new session on Unix
+        MPR_CMD_NEW_SESSION     Create a new session on Unix, a job object on Windows
         MPR_CMD_SHOW            Show the commands window on Windows
         MPR_CMD_IN              Connect to stdin
  */
@@ -6460,7 +6502,9 @@ PUBLIC int mprStartCmd(MprCmd *cmd, int argc, cchar **argv, cchar **envp, int fl
         }
     }
 #endif
-    prepWinCommand(cmd);
+    if (prepWinCommand(cmd) < 0) {
+        return MPR_ERR_BAD_ARGS;
+    }
 
     if (envp == 0) {
         envp = cmd->defaultEnv;
@@ -6494,7 +6538,10 @@ PUBLIC int mprStartCmd(MprCmd *cmd, int argc, cchar **argv, cchar **envp, int fl
         sunlock(cmd);
         return MPR_ERR_CANT_OPEN;
     }
+    //  A child that exits at once must not be reaped before its pid is recorded
+    mprLock(cmd->mutex);
     rc = startProcess(cmd);
+    mprUnlock(cmd->mutex);
 
     cmd->originalPid = cmd->pid;
     mprAddItem(MPR->cmdService->cmds, cmd);
@@ -6539,6 +6586,10 @@ PUBLIC int mprStopCmd(MprCmd *cmd, int signal)
     cmd->stopped = 1;
     if (mprIsCmdRunning(cmd)) {
 #if ME_WIN_LIKE
+        //  A job also holds the grandchildren, which TerminateProcess would leave running
+        if (cmd->job) {
+            return TerminateJobObject(cmd->job, 2) == 0;
+        }
         return TerminateProcess(cmd->process, 2) == 0;
 #elif VXWORKS
         return taskDelete(cmd->pid);
@@ -6609,22 +6660,53 @@ PUBLIC ssize mprReadCmd(MprCmd *cmd, int channel, char *buf, ssize bufsize)
 
 
 /*
-    Do non-blocking I/O - except on windows - will block
+    Do non-blocking I/O. Returns -1 with EAGAIN when the child has not drained its pipe.
  */
 PUBLIC ssize mprWriteCmd(MprCmd *cmd, int channel, cchar *buf, ssize bufsize)
 {
 #if ME_WIN_LIKE
+    DWORD wrote, len;
+
     /*
         No waiting. Use this just to check if the process has exited and thus EOF on the pipe.
      */
     if (cmd->pid == 0 || WaitForSingleObject(cmd->process, 0) == WAIT_OBJECT_0) {
         return -1;
     }
-#endif
+    if (bufsize <= 0) {
+        bufsize = slen(buf);
+    }
+    /*
+        PIPE_NOWAIT prevents stdin writes from blocking the dispatcher. ERROR_NO_DATA can also mean the child
+        closed stdin, so retry while it is alive.
+     */
+    /*
+        Halve the write size until it fits the free space in a partially drained pipe.
+     */
+    len = (DWORD) min(bufsize, ME_MPR_CMD_PIPE_SIZE);
+    while (1) {
+        if (!WriteFile(cmd->files[channel].handle, buf, len, &wrote, NULL)) {
+            if (GetLastError() == ERROR_NO_DATA && WaitForSingleObject(cmd->process, 0) != WAIT_OBJECT_0) {
+                SetLastError(WSAEWOULDBLOCK);
+            }
+            return -1;
+        }
+        if (wrote > 0 || len <= ME_BUFSIZE) {
+            break;
+        }
+        len /= 2;
+    }
+    if (wrote == 0) {
+        SetLastError(WSAEWOULDBLOCK);
+        return -1;
+    }
+    return (ssize) wrote;
+#else
     if (bufsize <= 0) {
         bufsize = slen(buf);
     }
     return write(cmd->files[channel].fd, (char*) buf, (wsize) bufsize);
+#endif
 }
 
 
@@ -6652,6 +6734,24 @@ PUBLIC ssize mprWriteCmdBlock(MprCmd *cmd, int channel, cchar *buf, ssize bufsiz
         total += wrote;
     }
     fcntl(file->fd, F_SETFL, fcntl(file->fd, F_GETFL) | O_NONBLOCK);
+    return total;
+#elif ME_WIN_LIKE
+    ssize total, wrote;
+
+    //  The pipe is non-blocking, so wait for the child to drain it. A child that exits ends the loop with -1.
+    total = 0;
+    while (bufsize > 0) {
+        if ((wrote = mprWriteCmd(cmd, channel, buf, bufsize)) < 0) {
+            if (mprGetError() != EAGAIN) {
+                return wrote;
+            }
+            mprNap(1);
+            continue;
+        }
+        buf += wrote;
+        bufsize -= wrote;
+        total += wrote;
+    }
     return total;
 #else
     return mprWriteCmd(cmd, channel, buf, bufsize);
@@ -6833,10 +6933,37 @@ PUBLIC int mprWaitForCmd(MprCmd *cmd, MprTicks timeout)
  */
 static bool reapCmd(MprCmd *cmd)
 {
+    bool reaped;
+
+    //  Serializes with startProcess recording the pid and with a reap on another thread
+    mprLock(cmd->mutex);
     if (!mprIsCmdRunning(cmd)) {
         // Already reaped, possibly by the child death handler on another thread
+        mprUnlock(cmd->mutex);
         return 1;
     }
+    reaped = collectExitStatus(cmd);
+    mprUnlock(cmd->mutex);
+
+    if (reaped) {
+        if (cmd->eofCount >= cmd->requiredEof) {
+            completeCommand(cmd);
+        }
+        mprDebug("mpr cmd", 6, "Process reaped: status %d, pid %lld, eof %d / %d", cmd->status,
+                 (int64) (intptr_t) cmd->originalPid, cmd->eofCount, cmd->requiredEof);
+        if (cmd->callback) {
+            (cmd->callback)(cmd, -1, cmd->callbackData);
+        }
+    }
+    return reaped;
+}
+
+
+/*
+    Collect the exit status if the child has exited. Called with cmd->mutex held. Returns true if reaped.
+ */
+static bool collectExitStatus(MprCmd *cmd)
+{
 #if ME_UNIX_LIKE
     {
         int status, rc;
@@ -6897,20 +7024,11 @@ static bool reapCmd(MprCmd *cmd)
             cmd->process = 0;
             cmd->thread = 0;
             cmd->pid = 0;
+            closeJob(cmd);
         }
     }
 #endif
-    if (cmd->pid == 0) {
-        if (cmd->eofCount >= cmd->requiredEof) {
-            completeCommand(cmd);
-        }
-        mprDebug("mpr cmd", 6, "Process reaped: status %d, pid %d, eof %d / %d", cmd->status, cmd->pid,
-                 cmd->eofCount, cmd->requiredEof);
-        if (cmd->callback) {
-            (cmd->callback)(cmd, -1, cmd->callbackData);
-        }
-    }
-    return cmd->pid == 0 ? 1 : 0;
+    return cmd->pid == 0;
 }
 
 
@@ -7011,7 +7129,7 @@ PUBLIC int mprGetCmdExitStatus(MprCmd *cmd)
 
 PUBLIC bool mprIsCmdRunning(MprCmd *cmd)
 {
-    return cmd->pid > 0;
+    return cmd->pid != 0;
 }
 
 
@@ -7262,6 +7380,36 @@ static bool isBatchProgram(cchar *path)
 
 
 /*
+    Create a job object that terminates all of its processes when the last handle to it closes
+ */
+static HANDLE makeKillOnCloseJob(void)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+    HANDLE                               job;
+
+    if ((job = CreateJobObject(NULL, NULL)) == 0) {
+        return 0;
+    }
+    memset(&limits, 0, sizeof(limits));
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+        CloseHandle(job);
+        return 0;
+    }
+    return job;
+}
+
+
+static void closeJob(MprCmd *cmd)
+{
+    if (cmd->job) {
+        CloseHandle(cmd->job);
+        cmd->job = 0;
+    }
+}
+
+
+/*
     An argument is safe for cmd.exe only if it holds no quote, variable expansion, escape, redirection,
     pipe, command separator, grouping or control character
  */
@@ -7281,8 +7429,9 @@ static bool isBatchSafeArg(cchar *arg)
 
 /*
     Create a single string command to invoke - windows doesn't support exec(argv)
+    Returns MPR_ERR_BAD_ARGS if an argument is not valid text in the code page the child parses it in.
  */
-static void prepWinCommand(MprCmd *cmd)
+static int prepWinCommand(MprCmd *cmd)
 {
 #if ME_WIN_LIKE
     /*
@@ -7307,6 +7456,16 @@ static void prepWinCommand(MprCmd *cmd)
      */
     argc = 0;
     for (len = 0, ap = cmd->argv; *ap; ap++) {
+#if ME_CHAR_LEN == 1
+        /*
+            CreateProcessA hands the command line to the child in the ANSI code page. Under a DBCS code page a lead
+            byte joins the next byte into one character, so a malformed sequence is parsed differently than quoted.
+         */
+        if (**ap && MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, *ap, -1, NULL, 0) == 0) {
+            mprLog("error mpr cmd", 0, "Argument %d is not valid in the ANSI code page", argc);
+            return MPR_ERR_BAD_ARGS;
+        }
+#endif
         len += (slen(*ap) * 2) + 2 + 1;
         argc++;
     }
@@ -7323,10 +7482,8 @@ static void prepWinCommand(MprCmd *cmd)
         quote = '"';
         if (*cp == '\0' || strpbrk(cp, " \t") != 0 || strchr(cp, quote) != 0) {
             /*
-                Escape by the rule the child's parser applies (CommandLineToArgvW and the CRT startup
-                code): a backslash is literal unless it precedes a quote, so a run of N backslashes
-                before a literal quote is emitted as 2N+1, and a run of N before the closing quote as
-                2N so that quote still terminates the argument.
+                Escape per CommandLineToArgvW: a backslash is literal unless it precedes a quote, so N backslashes
+                before a literal quote become 2N+1, and N before the closing quote become 2N.
              */
             *dp++ = quote;
             while (*cp) {
@@ -7341,6 +7498,12 @@ static void prepWinCommand(MprCmd *cmd)
                 for (i = 0; i < backslashes; i++) {
                     *dp++ = '\\';
                 }
+#if ME_CHAR_LEN == 1
+                //  A DBCS trail byte may be 0x5C or a quote: lead and trail are one character and are never escaped
+                if (*cp && IsDBCSLeadByte((BYTE) *cp) && cp[1]) {
+                    *dp++ = *cp++;
+                }
+#endif
                 if (*cp) {
                     *dp++ = *cp++;
                 }
@@ -7357,6 +7520,7 @@ static void prepWinCommand(MprCmd *cmd)
     *dp = '\0';
     mprLog("info mpr cmd", 6, "Windows command line: %s", cmd->command);
 #endif /* ME_WIN_LIKE */
+    return 0;
 }
 
 
@@ -7371,7 +7535,7 @@ static int startProcess(MprCmd *cmd)
     STARTUPINFO startInfo;
 #endif
     LPSTARTUPINFO startupInfo;
-    HANDLE        handles[MPR_CMD_MAX_PIPE];
+    HANDLE        handles[MPR_CMD_MAX_PIPE], job;
     cchar         *envBlock;
     SIZE_T        attrSize;
     DWORD         createFlags;
@@ -7430,6 +7594,19 @@ static int startProcess(MprCmd *cmd)
         }
     }
     createFlags = 0;
+
+    /*
+        A new session holds the command's descendants in a job so stopping the command stops them. The process is
+        created suspended so it cannot start a child before it is in the job.
+     */
+    job = 0;
+    if ((cmd->flags & MPR_CMD_NEW_SESSION) && !(cmd->flags & MPR_CMD_DETACH)) {
+        if ((job = makeKillOnCloseJob()) == 0) {
+            mprLog("error mpr cmd", 0, "Cannot create job for %s, %d", cmd->program, mprGetOsError());
+            return MPR_ERR_CANT_CREATE;
+        }
+        createFlags |= CREATE_SUSPENDED;
+    }
 #if defined(PROC_THREAD_ATTRIBUTE_HANDLE_LIST) && defined(EXTENDED_STARTUPINFO_PRESENT)
     attrSize = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &attrSize);
@@ -7457,6 +7634,9 @@ static int startProcess(MprCmd *cmd)
             DeleteProcThreadAttributeList(startInfo.lpAttributeList);
         }
 #endif
+        if (job) {
+            CloseHandle(job);
+        }
         if (err == ERROR_DIRECTORY) {
             mprLog("error mpr cmd", 0, "Cannot create process: %s, directory %s is invalid", cmd->program, cmd->dir);
         } else {
@@ -7469,6 +7649,15 @@ static int startProcess(MprCmd *cmd)
         DeleteProcThreadAttributeList(startInfo.lpAttributeList);
     }
 #endif
+    if (job && (!AssignProcessToJobObject(job, procInfo.hProcess) || ResumeThread(procInfo.hThread) == (DWORD) -1)) {
+        mprLog("error mpr cmd", 0, "Cannot add %s to its job, %d", cmd->program, mprGetOsError());
+        TerminateProcess(procInfo.hProcess, 2);
+        CloseHandle(procInfo.hProcess);
+        CloseHandle(procInfo.hThread);
+        CloseHandle(job);
+        return MPR_ERR_CANT_CREATE;
+    }
+    cmd->job = job;
     cmd->thread = procInfo.hThread;
     cmd->process = procInfo.hProcess;
     cmd->pid = procInfo.dwProcessId;
@@ -7481,6 +7670,7 @@ static int makeChannel(MprCmd *cmd, int index)
     SECURITY_ATTRIBUTES att;
     HANDLE              readHandle, writeHandle, serverHandle;
     MprCmdFile          *file;
+    DWORD               mode;
     int                 readFd, writeFd;
 
     /*
@@ -7492,12 +7682,25 @@ static int makeChannel(MprCmd *cmd, int index)
     att.bInheritHandle = 1;
 
     file = &cmd->files[index];
-    if (!CreatePipe(&readHandle, &writeHandle, &att, 256 * 1024)) {
+    if (!CreatePipe(&readHandle, &writeHandle, &att, ME_MPR_CMD_PIPE_SIZE)) {
         mprLog("error mpr cmd", 0, "Cannot create stdio pipes. Err %d", mprGetOsError());
         return MPR_ERR_CANT_CREATE;
     }
     serverHandle = (index == MPR_CMD_STDIN) ? writeHandle : readHandle;
     SetHandleInformation(serverHandle, HANDLE_FLAG_INHERIT, 0);
+    if (index == MPR_CMD_STDIN) {
+        /*
+            Make the server end non-blocking so writes to the child cannot block the dispatcher. The child's end
+            stays blocking.
+         */
+        mode = PIPE_NOWAIT;
+        if (!SetNamedPipeHandleState(writeHandle, &mode, NULL, NULL)) {
+            mprLog("error mpr cmd", 0, "Cannot set stdin pipe non-blocking. Err %d", mprGetOsError());
+            CloseHandle(readHandle);
+            CloseHandle(writeHandle);
+            return MPR_ERR_CANT_CREATE;
+        }
+    }
 
     readFd = _open_osfhandle((intptr_t) readHandle, 0);
     writeFd = _open_osfhandle((intptr_t) writeHandle, 0);
@@ -7548,16 +7751,18 @@ static int makeChannel(MprCmd *cmd, int index)
 static int makeChannel(MprCmd *cmd, int index)
 {
     MprCmdFile *file;
+    char       *name;
     int        nonBlock;
     static int tempSeed = 0;
 
     file = &cmd->files[index];
-    file->name = sfmt("/pipe/%s_%d_%d", ME_NAME, taskIdSelf(), tempSeed++);
+    name = sfmt("/pipe/%s_%p_%d", ME_NAME, (void*) taskIdSelf(), tempSeed++);
 
-    if (pipeDevCreate(file->name, 6, ME_BUFSIZE) < 0) {
+    if (pipeDevCreate(name, 6, ME_BUFSIZE) < 0) {
         mprLog("error mpr cmd", 0, "Cannot create pipes to run %s", cmd->program);
         return MPR_ERR_CANT_OPEN;
     }
+    file->name = name;
     /*
         Open the server end of the pipe. MPR_CMD_STDIN is from the client's perspective.
      */
@@ -7728,12 +7933,20 @@ PUBLIC int startProcess(MprCmd *cmd)
     entryPoint = sjoin("_", entryPoint, NULL);
 #endif
     if (mprFindVxSym(sysSymTbl, entryPoint, (char**) (void*) &entryFn) < 0) {
+        /*
+            Reuse a loaded module rather than load another copy of the object per request.
+         */
+        if (mprLookupModule(cmd->program) != 0) {
+            mprLog("error mpr cmd", 0, "Module %s does not export the entry point %s", cmd->program, entryPoint);
+            return MPR_ERR_CANT_ACCESS;
+        }
         if ((mp = mprCreateModule(cmd->program, cmd->program, NULL, NULL)) == 0) {
             mprLog("error mpr cmd", 0, "Cannot create module");
             return MPR_ERR_CANT_CREATE;
         }
         if (mprLoadModule(mp) < 0) {
             mprLog("error mpr cmd", 0, "Cannot load DLL %s, errno %d", program, mprGetOsError());
+            mprUnloadModule(mp);
             return MPR_ERR_CANT_READ;
         }
         if (mprFindVxSym(sysSymTbl, entryPoint, (char**) (void*) &entryFn) < 0) {
@@ -7748,7 +7961,7 @@ PUBLIC int startProcess(MprCmd *cmd)
                          (_Vx_usr_arg_t) cmd->program, (_Vx_usr_arg_t) entryFn, (_Vx_usr_arg_t) cmd,
                          0, 0, 0, 0, 0, 0, 0);
 
-    if (cmd->pid < 0) {
+    if (cmd->pid == TASK_ID_ERROR) {
         mprLog("error mpr cmd", 0, "Cannot create task %s, errno %d", entryPoint, mprGetOsError());
         cmd->pid = 0;
         return MPR_ERR_CANT_CREATE;
@@ -7770,7 +7983,8 @@ static void cmdTaskEntry(char *program, MprCmdTaskFn entry, MprCmd *cmd)
 {
     MprCmdFile *files;
     char       *item;
-    int        inFd, outFd, errFd, id, next;
+    TASK_ID    id;
+    int        inFd, outFd, errFd, next;
 
     /*
         Open standard I/O files (in/out are from the server's perspective)
@@ -9343,8 +9557,8 @@ static uint cipherText[6] = {
 
 
 /*
-    Run the Blowfish schedule over "salt:key" and return the encoded cipher text. The caller
-    decides what "key" is: BF1 passes the password through unchanged, BF2 passes its SHA digest.
+    Run the Blowfish schedule over "salt:key" and return the encoded cipher text. BF1 passes the password as the
+    key, BF2 passes its SHA digest.
  */
 static char *cryptBlock(cchar *key, cchar *salt, int rounds)
 {
@@ -9373,8 +9587,7 @@ static char *cryptBlock(cchar *key, cchar *salt, int rounds)
 
 
 /*
-    BF1. Retained with its original semantics so hashes already in the field keep verifying. New
-    hashes are not written in this format. See mprMakePassword.
+    BF1. Verify only: new hashes are not written in this format. See mprMakePassword.
  */
 PUBLIC char *mprCryptPassword(cchar *password, cchar *salt, int rounds)
 {
@@ -9440,8 +9653,7 @@ PUBLIC char *mprMakePassword(cchar *password, int saltLength, int rounds)
         rounds = ME_MPR_BF_ROUNDS;
     }
     /*
-        A null salt would be formatted into the hash as the literal "null", giving every password on
-        the device the same salt. Fail rather than issue one.
+        Fail on a null salt rather than format the literal "null" into the hash.
      */
     if ((salt = mprMakeSalt(saltLength)) == 0) {
         return 0;
@@ -9454,7 +9666,7 @@ PUBLIC bool mprCheckPassword(cchar *plainTextPassword, cchar *passwordHash)
 {
     cchar *algorithm, *given, *rounds, *salt, *s1, *s2;
     char  *tok, *hash;
-    ssize match;
+    ssize match, rejected;
 
     if (!passwordHash || !plainTextPassword) {
         return 0;
@@ -9473,13 +9685,14 @@ PUBLIC bool mprCheckPassword(cchar *plainTextPassword, cchar *passwordHash)
         return 0;
     }
     /*
-        Verify in the format the stored hash was written in. A BF1 hash cannot be upgraded in place,
-        because the stored value never depended on the password it is supposed to check.
+        Verify in the format the stored hash was written in. A key that does not fit the window is rejected only
+        after the hash is computed, so rejection time depends on the stored hash's rounds alone.
      */
+    rejected = 0;
     if (smatch(algorithm, CRYPT_BLOWFISH2)) {
         // Reject salts that leave part of the digest outside the key window
         if (slen(salt) + 1 + MPR_BF2_DIGEST_LEN > MPR_BF_KEY_WINDOW) {
-            return 0;
+            rejected = 1;
         }
         given = cryptPassword2(plainTextPassword, salt, atoi(rounds));
 
@@ -9489,7 +9702,7 @@ PUBLIC bool mprCheckPassword(cchar *plainTextPassword, cchar *passwordHash)
             The caller checks the margin using its username/realm/password lengths.
          */
         if ((slen(salt) + 1 + slen(plainTextPassword)) >= MPR_BF_KEY_WINDOW) {
-            return 0;
+            rejected = 1;
         }
         given = mprCryptPassword(plainTextPassword, salt, atoi(rounds));
     }
@@ -9497,7 +9710,7 @@ PUBLIC bool mprCheckPassword(cchar *plainTextPassword, cchar *passwordHash)
         return 0;
     }
 
-    match = slen(given) ^ slen(hash);
+    match = rejected | (slen(given) ^ slen(hash));
     for (s1 = given, s2 = hash; *s1 && *s2; s1++, s2++) {
         match |= (*s1 & 0xFF) ^ (*s2 & 0xFF);
     }
@@ -9876,6 +10089,29 @@ static MprList *disk_listDir(MprDiskFileSystem *fs, cchar *path)
 #endif /* !WIN */
 
 
+#if ME_UNIX_LIKE
+#ifndef O_DIRECTORY
+    #define O_DIRECTORY 0
+#endif
+
+/*
+    Set the owner via a descriptor on the directory just created so a path swapped for a symbolic link cannot redirect it
+ */
+static int disk_setDirOwner(cchar *path, int owner, int group)
+{
+    struct stat sb;
+    int         fd, rc;
+
+    if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) < 0) {
+        return -1;
+    }
+    rc = (fstat(fd, &sb) < 0 || !S_ISDIR(sb.st_mode) || fchown(fd, owner, group) < 0) ? -1 : 0;
+    close(fd);
+    return rc;
+}
+#endif
+
+
 static int disk_makeDir(MprDiskFileSystem *fs, cchar *path, int perms, int owner, int group)
 {
     int rc;
@@ -9897,7 +10133,7 @@ static int disk_makeDir(MprDiskFileSystem *fs, cchar *path, int perms, int owner
         return MPR_ERR_CANT_CREATE;
     }
 #if ME_UNIX_LIKE
-    if ((owner != -1 || group != -1) && chown(path, owner, group) < 0) {
+    if ((owner != -1 || group != -1) && disk_setDirOwner(path, owner, group) < 0) {
         rmdir(path);
         return MPR_ERR_CANT_COMPLETE;
     }
@@ -11425,6 +11661,14 @@ PUBLIC char *mprEscapeCmd(cchar *cmd, int esc)
             continue;
         }
 #endif
+#if ME_WIN_LIKE && ME_CHAR_LEN == 1
+        //  Under a DBCS code page a lead byte and its trail byte are one character: never escape between them
+        if (IsDBCSLeadByte(c) && *cmd && MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, cmd - 1, 2, NULL, 0) > 0) {
+            *op++ = c;
+            *op++ = (uchar) *cmd++;
+            continue;
+        }
+#endif
         if (shellEscape(c)) {
             *op++ = esc;
         }
@@ -12446,7 +12690,7 @@ PUBLIC int mprGetFileChar(MprFile *file)
 
 static char *findNewline(cchar *str, cchar *newline, ssize len, ssize *nlen)
 {
-    char  *start, *best;
+    cchar *start, *best;
     ssize newlines;
     int   i;
 
@@ -12474,7 +12718,8 @@ static char *findNewline(cchar *str, cchar *newline, ssize len, ssize *nlen)
             }
         }
     }
-    return best;
+    //  The newline is in the caller's buffer, which the caller may modify
+    return (char*) best;
 }
 
 
@@ -13605,7 +13850,6 @@ static MprJson *queryCore(MprJson *obj, cchar *key, MprJson *value, int flags);
 static MprJson *queryLeaf(MprJson *obj, cchar *property, MprJson *value, int flags);
 static MprJson *setProperty(MprJson *obj, cchar *name, MprJson *child);
 static void setValue(MprJson *obj, cchar *value, int type);
-static int setValueCallback(MprJsonParser *parser, MprJson *obj, cchar *name, MprJson *child);
 static void spaces(MprBuf *buf, int count);
 
 /************************************ Code ************************************/
@@ -13619,11 +13863,8 @@ static void manageJson(MprJson *obj, int flags)
         mprMark(obj->value);
         mprMark(obj->index);
         /*
-            Mark the children iteratively rather than letting each child mark its siblings. mprMark
-            invokes the manager directly, so a chain marked sibling to sibling costs one stack frame
-            per element and a long chain overflows the marking thread's stack. This loop reaches every
-            node in the ring, so prev and next need no marking. Stop on null in case a chain was ever
-            built without closing the ring.
+            Mark children iteratively so a long sibling chain does not recurse once per element. The loop reaches
+            every node in the ring, so prev and next need no marking. Stop on null if the ring is not closed.
          */
         if ((child = obj->children) != 0) {
             do {
@@ -13706,7 +13947,7 @@ PUBLIC MprJson *mprParseJsonEx(cchar *str, MprJsonCallback *callback, void *data
         parser->callback.parseError = jsonErrorCallback;
     }
     if (parser->callback.setValue == 0) {
-        parser->callback.setValue = setValueCallback;
+        parser->callback.setValue = mprJsonSetValue;
     }
     parser->data = data;
     parser->state = MPR_JSON_STATE_VALUE;
@@ -13874,10 +14115,7 @@ static MprJson *jsonParse(MprJsonParser *parser, MprJson *obj)
                 return 0;
             }
             /*
-                Bound width as well as depth. A flat array is one level deep, but its elements form a
-                single sibling chain that the collector marks by recursing once per link, so a long
-                chain exhausts the marking thread's stack. Refuse while parsing, so an oversized
-                document is never built.
+                Bound width as well as depth: a long sibling chain exhausts the marking thread's stack.
              */
             if (++parser->nodes > ME_MAX_JSON_NODES) {
                 mprSetJsonError(parser, "JSON has too many elements. Limit %d", ME_MAX_JSON_NODES);
@@ -13965,6 +14203,48 @@ static void puttok(MprJsonParser *parser)
 
 
 /*
+    Decode exactly four hex digits. Return the value or -1 if any is not a hex digit (including the terminator).
+ */
+static int getHex4(cchar *cp)
+{
+    int d, i, val;
+
+    for (i = val = 0; i < 4; i++) {
+        d = tolower((uchar) cp[i]);
+        if (isdigit((uchar) d)) {
+            val = (val * 16) + d - '0';
+        } else if (d >= 'a' && d <= 'f') {
+            val = (val * 16) + d - 'a' + 10;
+        } else {
+            return -1;
+        }
+    }
+    return val;
+}
+
+
+//  Append a code point as UTF-8
+static void putUtf8(MprBuf *buf, int c)
+{
+    if (c < 0x80) {
+        mprPutCharToBuf(buf, c);
+    } else if (c < 0x800) {
+        mprPutCharToBuf(buf, 0xC0 | (c >> 6));
+        mprPutCharToBuf(buf, 0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        mprPutCharToBuf(buf, 0xE0 | (c >> 12));
+        mprPutCharToBuf(buf, 0x80 | ((c >> 6) & 0x3F));
+        mprPutCharToBuf(buf, 0x80 | (c & 0x3F));
+    } else {
+        mprPutCharToBuf(buf, 0xF0 | (c >> 18));
+        mprPutCharToBuf(buf, 0x80 | ((c >> 12) & 0x3F));
+        mprPutCharToBuf(buf, 0x80 | ((c >> 6) & 0x3F));
+        mprPutCharToBuf(buf, 0x80 | (c & 0x3F));
+    }
+}
+
+
+/*
     Get the next token. Returns the token ID and also stores it in parser->tokid.
     Residuals: parser->token set to the token text. parser->errorMsg for parse error diagnostics.
     Note: parser->token is a reference into the parse buffer and will be overwritten on the next call to gettok.
@@ -13973,7 +14253,7 @@ static int gettok(MprJsonParser *parser)
 {
     cchar *cp, *value;
     ssize len;
-    int   c, d, i, val;
+    int   c, low, val;
 
     assert(parser);
     if (!parser || !parser->input) {
@@ -14090,20 +14370,25 @@ static int gettok(MprJsonParser *parser)
                             } else if (*cp == 't') {
                                 mprPutCharToBuf(parser->buf, '\t');
                             } else if (*cp == 'u') {
-                                for (i = val = 0, ++cp; i < 4 && *cp; i++) {
-                                    d = tolower((uchar) * cp);
-                                    if (isdigit((uchar) d)) {
-                                        val = (val * 16) + d - '0';
-                                    } else if (d >= 'a' && d <= 'f') {
-                                        val = (val * 16) + d - 'a' + 10;
-                                    } else {
-                                        mprSetJsonError(parser, "Unexpected hex characters");
-                                        break;
-                                    }
-                                    cp++;
+                                //  Decode to UTF-8. Reject lone surrogates and NUL which would truncate the string
+                                if ((val = getHex4(&cp[1])) < 0) {
+                                    mprSetJsonError(parser, "Unexpected hex characters");
+                                    break;
                                 }
-                                mprPutCharToBuf(parser->buf, val);
-                                cp--;
+                                cp += 4;
+                                if (val >= 0xD800 && val <= 0xDBFF && cp[1] == '\\' && cp[2] == 'u' &&
+                                    (low = getHex4(&cp[3])) >= 0xDC00 && low <= 0xDFFF) {
+                                    val = 0x10000 + ((val - 0xD800) << 10) + (low - 0xDC00);
+                                    cp += 6;
+                                } else if (val >= 0xD800 && val <= 0xDFFF) {
+                                    mprSetJsonError(parser, "Invalid unicode surrogate");
+                                    break;
+                                }
+                                if (val == 0) {
+                                    mprSetJsonError(parser, "Unexpected null character");
+                                    break;
+                                }
+                                putUtf8(parser->buf, val);
                             } else {
                                 mprSetJsonError(parser, "Unexpected input");
                                 break;
@@ -15316,11 +15601,12 @@ static int checkBlockCallback(MprJsonParser *parser, cchar *name, bool leave)
 
 
 /*
-    Note: name is allocated
+    Default setValue callback. The name is allocated and becomes the property name; a NULL name appends an unnamed
+    element, as in an array. Exported so a caller's setValue callback can count or filter values and then store them.
  */
-static int setValueCallback(MprJsonParser *parser, MprJson *obj, cchar *name, MprJson *child)
+PUBLIC int mprJsonSetValue(MprJsonParser *parser, MprJson *obj, cchar *name, MprJson *child)
 {
-    return setProperty(obj, name, child) != 0;
+    return setProperty(obj, name, child) ? 0 : MPR_ERR_CANT_WRITE;
 }
 
 
@@ -15536,8 +15822,8 @@ PUBLIC void mprManageKqueue(MprWaitService *ws, int flags)
 PUBLIC int mprNotifyOn(MprWaitHandler *wp, int mask)
 {
     MprWaitService *ws;
-    struct kevent  interest[4], *kp;
-    int            fd;
+    struct kevent  interest[4], results[4], *kp;
+    int            count, error, fd, i, rc;
 
     assert(wp);
     if ((ws = wp->service) == 0) {
@@ -15551,34 +15837,34 @@ PUBLIC int mprNotifyOn(MprWaitHandler *wp, int mask)
     if (wp->desiredMask != mask) {
         assert(fd >= 0);
         if (wp->desiredMask & MPR_READABLE && !(mask & MPR_READABLE)) {
-            EV_SET(kp, fd, EVFILT_READ, EV_DELETE, 0, 0, 0);
+            EV_SET(kp, fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, 0);
             kp++;
         }
         if (wp->desiredMask & MPR_WRITABLE && !(mask & MPR_WRITABLE)) {
-            EV_SET(kp, fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0);
+            EV_SET(kp, fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, 0);
             kp++;
         }
         if (mask & MPR_READABLE) {
-            EV_SET(kp, fd, EVFILT_READ, EV_ADD, 0, 0, (void*) (size_t) wp->generation);
+            EV_SET(kp, fd, EVFILT_READ, EV_ADD | EV_RECEIPT, 0, 0, (void*) (size_t) wp->generation);
             kp++;
         }
         if (mask & MPR_WRITABLE) {
-            EV_SET(kp, fd, EVFILT_WRITE, EV_ADD, 0, 0, (void*) (size_t) wp->generation);
+            EV_SET(kp, fd, EVFILT_WRITE, EV_ADD | EV_RECEIPT, 0, 0, (void*) (size_t) wp->generation);
             kp++;
         }
         wp->desiredMask = mask;
-        if (kevent(ws->kq, interest, (int) (kp - interest), NULL, 0, NULL) < 0) {
-            /*
-                Reissue and get results. Test for broken pipe case.
-             */
-            if (mask) {
-                memset(interest, 0, sizeof(kevent));
-                int rc = kevent(ws->kq, interest, 1, interest, 1, NULL);
-                if (rc == 1 && (interest[0].flags & EV_ERROR) && (interest[0].data == EPIPE)) {
-                    /* Broken PIPE - just ignore */
-                } else {
-                    mprLog("error mpr event", 4, "Cannot issue notifier wakeup event, errno=%d", errno);
-                }
+        /*
+            EV_RECEIPT returns one result per change. A deleted filter may already be gone (ENOENT) and a pipe may
+            have lost its reader (EPIPE).
+         */
+        count = (int) (kp - interest);
+        if ((rc = kevent(ws->kq, interest, count, results, count, NULL)) < 0) {
+            mprLog("error mpr event", 4, "Cannot update kqueue for fd %d, errno=%d", fd, errno);
+        }
+        for (i = 0; i < rc; i++) {
+            error = (int) results[i].data;
+            if ((results[i].flags & EV_ERROR) && error != 0 && error != ENOENT && error != EPIPE) {
+                mprLog("error mpr event", 4, "Cannot update kqueue for fd %d, error=%d", fd, error);
             }
         }
         mprSetItem(ws->handlerMap, fd, mask ? wp : 0);
@@ -16550,9 +16836,114 @@ static void swapElt(char *a, char *b, ssize width)
 }
 
 
+#define SORT_INSERTION_LIMIT 12
+
+#define ELT(i) (array + (i) * esize)
+
+static void insertionSort(char *array, ssize nelt, ssize esize, MprSortProc cmp, void *ctx)
+{
+    ssize   i, j;
+
+    for (i = 1; i < nelt; i++) {
+        for (j = i; j > 0 && cmp(ELT(j - 1), ELT(j), ctx) > 0; j--) {
+            swapElt(ELT(j - 1), ELT(j), esize);
+        }
+    }
+}
+
+
+static void siftDown(char *array, ssize root, ssize nelt, ssize esize, MprSortProc cmp, void *ctx)
+{
+    ssize   child;
+
+    while ((child = 2 * root + 1) < nelt) {
+        if (child + 1 < nelt && cmp(ELT(child), ELT(child + 1), ctx) < 0) {
+            child++;
+        }
+        if (cmp(ELT(root), ELT(child), ctx) >= 0) {
+            break;
+        }
+        swapElt(ELT(root), ELT(child), esize);
+        root = child;
+    }
+}
+
+
+static void heapSort(char *array, ssize nelt, ssize esize, MprSortProc cmp, void *ctx)
+{
+    ssize   i;
+
+    for (i = nelt / 2 - 1; i >= 0; i--) {
+        siftDown(array, i, nelt, esize, cmp, ctx);
+    }
+    for (i = nelt - 1; i > 0; i--) {
+        swapElt(ELT(0), ELT(i), esize);
+        siftDown(array, 0, i, esize, cmp, ctx);
+    }
+}
+
+
+/*
+    Introspective quicksort. Recursion is confined to the smaller partition, so the stack depth is O(log n), and a
+    depth budget hands pathological input to heap sort, so the comparison count is O(n log n). Not stable.
+ */
+static void sortRange(char *array, ssize nelt, ssize esize, MprSortProc cmp, void *ctx, int budget)
+{
+    ssize   i, j, mid, last;
+
+    while (nelt > SORT_INSERTION_LIMIT) {
+        if (budget-- <= 0) {
+            heapSort(array, nelt, esize, cmp, ctx);
+            return;
+        }
+        /*
+            Median of three to the front as the pivot
+         */
+        mid = nelt / 2;
+        last = nelt - 1;
+        if (cmp(ELT(mid), ELT(0), ctx) < 0) {
+            swapElt(ELT(mid), ELT(0), esize);
+        }
+        if (cmp(ELT(last), ELT(0), ctx) < 0) {
+            swapElt(ELT(last), ELT(0), esize);
+        }
+        if (cmp(ELT(last), ELT(mid), ctx) < 0) {
+            swapElt(ELT(last), ELT(mid), esize);
+        }
+        swapElt(ELT(0), ELT(mid), esize);
+
+        /*
+            Partition. Both scans stop on elements equal to the pivot, which keeps runs of equal keys balanced.
+         */
+        i = 0;
+        j = nelt;
+        while (1) {
+            while (++i < last && cmp(ELT(i), ELT(0), ctx) < 0) {}
+            while (--j > 0 && cmp(ELT(j), ELT(0), ctx) > 0) {}
+            if (i >= j) {
+                break;
+            }
+            swapElt(ELT(i), ELT(j), esize);
+        }
+        swapElt(ELT(0), ELT(j), esize);
+
+        if (j < nelt - j - 1) {
+            sortRange(array, j, esize, cmp, ctx, budget);
+            array = ELT(j + 1);
+            nelt -= j + 1;
+        } else {
+            sortRange(ELT(j + 1), nelt - j - 1, esize, cmp, ctx, budget);
+            nelt = j;
+        }
+    }
+    insertionSort(array, nelt, esize, cmp, ctx);
+}
+
+
 PUBLIC void *mprSort(void *base, ssize nelt, ssize esize, MprSortProc cmp, void *ctx)
 {
-    char *array, *pivot, *left, *right, *end;
+    ssize   n;
+    int     budget;
 
     if (nelt < 2 || esize <= 0) {
         return base;
@@ -16560,26 +16951,10 @@ PUBLIC void *mprSort(void *base, ssize nelt, ssize esize, MprSortProc cmp, void 
     if (!cmp) {
         cmp = defaultSort;
     }
-    array = base;
-    end = array + (nelt * esize);
-    left = array;
-    right = array + ((nelt - 1) * esize);
-    pivot = array;
-
-    while (left < right) {
-        while (left < end && cmp(left, pivot, ctx) <= 0) {
-            left += esize;
-        }
-        while (cmp(right, pivot, ctx) > 0) {
-            right -= esize;
-        }
-        if (left < right) {
-            swapElt(left, right, esize);
-        }
+    for (budget = 0, n = nelt; n > 0; n >>= 1) {
+        budget += 2;
     }
-    swapElt(pivot, right, esize);
-    mprSort(array, (right - array) / esize, esize, cmp, ctx);
-    mprSort(left, nelt - ((left - array) / esize), esize, cmp, ctx);
+    sortRange(base, nelt, esize, cmp, ctx, budget);
     return base;
 }
 
@@ -17018,7 +17393,7 @@ PUBLIC int mprStartLogging(cchar *logSpec, int flags)
         } else if (MPR->logSize > 0 && info.valid && info.size > MPR->logSize) {
             mode = (mode & ~O_APPEND) | O_TRUNC;
         }
-        if ((file = mprOpenFile(path, mode, 0600)) == 0) {
+        if ((file = mprOpenLogFile(path, mode)) == 0) {
             mprPrintf("Cannot open log file %s, errno=%d", path, errno);
             return MPR_ERR_CANT_OPEN;
         }
@@ -17053,6 +17428,37 @@ PUBLIC void mprLogConfig()
     mprLog(name, 2, "Host:               %s", mprGetHostName());
     mprLog(name, 2, "PID:                %d", getpid());
     mprLog(name, 2, "----------------------------------");
+}
+
+
+/*
+    Logs are opened with privilege in a directory the server account may write, so refuse a symbolic link, a hard
+    link or a non-regular file at the path. O_TRUNC is applied after the check so a refused link is not truncated.
+ */
+PUBLIC MprFile *mprOpenLogFile(cchar *path, int mode)
+{
+    MprFile *file;
+#if ME_UNIX_LIKE
+    struct stat sbuf;
+
+    if ((file = mprOpenFile(path, (mode & ~O_TRUNC) | O_NOFOLLOW, 0600)) == 0) {
+        return 0;
+    }
+    if (file->fd >= 0) {
+        if (fstat(file->fd, &sbuf) < 0 || !S_ISREG(sbuf.st_mode) || sbuf.st_nlink != 1) {
+            mprCloseFile(file);
+            errno = EMLINK;
+            return 0;
+        }
+        if ((mode & O_TRUNC) && ftruncate(file->fd, 0) < 0) {
+            mprCloseFile(file);
+            return 0;
+        }
+    }
+#else
+    file = mprOpenFile(path, mode | O_NOFOLLOW, 0600);
+#endif
+    return file;
 }
 
 
@@ -17166,20 +17572,23 @@ static void backupLog()
             //  No backups to rotate into, so enforce the cap by restarting the log
             rotated = unlink(MPR->logPath) == 0;
         }
-        if (!rotated) {
-            mprPrintf("Cannot backup log %s, errno=%d\n", MPR->logPath, errno);
-        }
-        //  Append: if the rotation failed this is the same file, and its records must not be overwritten
-        mode = O_CREAT | O_WRONLY | O_APPEND | O_TEXT | O_NOFOLLOW;
-        if ((file = mprOpenFile(MPR->logPath, mode, 0600)) == 0) {
+        /*
+            If rotation fails, truncate through the checked descriptor to enforce the disk limit without
+            directory write permission. Report the loss in both logs.
+         */
+        mode = O_CREAT | O_WRONLY | O_TEXT | O_NOFOLLOW | (rotated ? O_APPEND : O_TRUNC);
+        if ((file = mprOpenLogFile(MPR->logPath, mode)) == 0) {
             mprPrintf("Cannot open log file %s, errno=%d", MPR->logPath, errno);
             unlock(MPR);
             return;
         }
         mprSetLogFile(file);
         if (!rotated) {
-            //  Retry after another logSize bytes rather than reopening the log for every record
-            MPR->logLength = 0;
+            mprPrintf("Cannot backup log %s, errno=%d. Restarted it in place to keep the size cap\n", MPR->logPath,
+                      errno);
+            MPR->logLength += mprWriteFileFmt(file, "%s 0 error mpr log, Cannot rotate log %s, errno %d. Restarted it "
+                                              "in place to keep the size cap. Give the server account write access to "
+                                              "the log directory.\n", mprGetDate(MPR_LOG_DATE), MPR->logPath, errno);
         }
         unlock(MPR);
     } else if (info.valid) {
@@ -17620,6 +18029,17 @@ static int defaultCiphers[] = {
     0
 };
 
+/*
+    Key exchange groups. Finite-field groups are omitted because ffdhe8192 costs the server about half a second per
+    handshake. MbedTLS has no post-quantum groups.
+ */
+static const uint16_t keyExchangeGroups[] = {
+    MBEDTLS_SSL_IANA_TLS_GROUP_X25519,
+    MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1,
+    MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1,
+    MBEDTLS_SSL_IANA_TLS_GROUP_NONE,
+};
+
 /***************************** Forward Declarations ***************************/
 
 static void     closeMbed(MprSocket *sp, bool gracefully);
@@ -17632,6 +18052,7 @@ static uint32_t verifyResumedPeer(MprSocket *sp);
 static char *getMbedState(MprSocket *sp);
 static uint32_t checkVerifyResult(MprSocket *sp, int rc, uint32_t vrc);
 static int      getPeerCertInfo(MprSocket *sp);
+static int      checkHostPolicy(MprSocket *sp);
 static int      handshakeMbed(MprSocket *sp);
 static void     manageMbedConfig(MbedConfig *cfg, int flags);
 static void     manageMbedGlobal(MbedGlobal *cfg, int flags);
@@ -17780,6 +18201,18 @@ static int configMbed(MprSsl *ssl, int flags, char **errorMsg)
     if (ssl->config && !ssl->changed) {
         return 0;
     }
+    /*
+        Fields only the OpenSSL provider honours. Silently ignoring them would leave a configured control
+        unenforced, so refuse the configuration.
+     */
+    if (ssl->caPath && *ssl->caPath) {
+        *errorMsg = sclone("MbedTLS does not support a certificate authority directory (caPath). Use a bundle file");
+        return MPR_ERR_BAD_ARGS;
+    }
+    if (ssl->device && *ssl->device) {
+        *errorMsg = sclone("MbedTLS does not support a crypto device (SSLEngine)");
+        return MPR_ERR_BAD_ARGS;
+    }
     if ((cfg = mprAllocObj(MbedConfig, manageMbedConfig)) == 0) {
         return MPR_ERR_MEMORY;
     }
@@ -17910,6 +18343,7 @@ static int configMbed(MprSsl *ssl, int flags, char **errorMsg)
         return MPR_ERR_BAD_ARGS;
     }
     mbedtls_ssl_conf_ciphersuites(mconf, cfg->ciphers ? cfg->ciphers : defaultCiphers);
+    mbedtls_ssl_conf_groups(mconf, keyExchangeGroups);
 #if ME_MPR_HAS_ALPN
     if (ssl->alpn) {
         mbedtls_ssl_conf_alpn_protocols(mconf, (cchar**) ssl->alpn->items);
@@ -18039,11 +18473,55 @@ static int handshakeMbed(MprSocket *sp)
         errno = EPROTO;
         return MPR_ERR_CANT_READ;
     }
+    if (checkHostPolicy(sp) < 0) {
+        sp->flags |= MPR_SOCKET_EOF | MPR_SOCKET_ERROR;
+        errno = EPROTO;
+        return MPR_ERR_CANT_READ;
+    }
     if (getPeerCertInfo(sp) < 0) {
         return MPR_ERR_CANT_CONNECT;
     }
     sp->secured = 1;
     return 1;
+}
+
+
+/*
+    MbedTLS cannot change the protocol range or cipher suites of a handshake once SNI selects a host. Refuse a
+    connection whose negotiated protocol or cipher suite the selected host does not permit.
+ */
+static int checkHostPolicy(MprSocket *sp)
+{
+    MbedSocket *mb;
+    MbedConfig *cfg;
+    int        id, mask, *cp;
+
+    mb = sp->sslSocket;
+    switch (mbedtls_ssl_get_version_number(&mb->ctx)) {
+    case MBEDTLS_SSL_VERSION_TLS1_2:
+        mask = MPR_PROTO_TLSV1_2;
+        break;
+    case MBEDTLS_SSL_VERSION_TLS1_3:
+        mask = MPR_PROTO_TLSV1_3;
+        break;
+    default:
+        mask = 0;
+        break;
+    }
+    if (!(sp->ssl->protocols & mask)) {
+        sp->errorMsg = sfmt("Protocol %s is not permitted for this host", mbedtls_ssl_get_version(&mb->ctx));
+        return MPR_ERR_BAD_STATE;
+    }
+    cfg = sp->ssl->config;
+    if (cfg->ciphers) {
+        id = mbedtls_ssl_get_ciphersuite_id_from_ssl(&mb->ctx);
+        for (cp = cfg->ciphers; *cp && *cp != id; cp++) {}
+        if (*cp == 0) {
+            sp->errorMsg = sfmt("Cipher %s is not permitted for this host", mbedtls_ssl_get_ciphersuite(&mb->ctx));
+            return MPR_ERR_BAD_STATE;
+        }
+    }
+    return 0;
 }
 
 
@@ -18089,7 +18567,7 @@ static uint32_t verifyResumedPeer(MprSocket *sp)
         return 0;
     }
     if ((peer = mbedtls_ssl_get_peer_cert(&mb->ctx)) == 0) {
-        return smatch(sp->ssl->verifyPeer, "require") ? MBEDTLS_X509_BADCERT_MISSING : 0;
+        return smatch(sp->ssl->verifyPeer, "optional") ? 0 : MBEDTLS_X509_BADCERT_MISSING;
     }
     cfg = sp->ssl->config;
     vrc = 0;
@@ -18279,12 +18757,13 @@ static ssize readMbed(MprSocket *sp, void *buf, ssize len)
                 return MPR_ERR_CANT_READ;
 
             } else {
+                //  The transport ended without close_notify, so the peer's data may be truncated
                 mprDebug("debug mpr ssl mbedtls", 4, "readMbed: error -0x%x", -rc);
-                sp->flags |= MPR_SOCKET_EOF;
+                sp->flags |= MPR_SOCKET_EOF | MPR_SOCKET_ERROR;
                 return MPR_ERR_CANT_READ;
             }
         } else if (rc == 0) {
-            sp->flags |= MPR_SOCKET_EOF;
+            sp->flags |= MPR_SOCKET_EOF | MPR_SOCKET_ERROR;
             return MPR_ERR_CANT_READ;
         }
         break;
@@ -18525,8 +19004,11 @@ static int setProtocols(mbedtls_ssl_config *mconf, int protocols, char **errorMs
  */
 static int verifyMbed(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *flags)
 {
-    MprSocket *sp;
-    MprSsl    *ssl;
+    MprSocket        *sp;
+    MprSsl           *ssl;
+
+    MbedConfig       *cfg;
+    mbedtls_x509_crl *crl;
 
     sp = data;
     ((MbedSocket*) sp->sslSocket)->verified = 1;
@@ -18534,6 +19016,24 @@ static int verifyMbed(void *data, mbedtls_x509_crt *crt, int depth, uint32_t *fl
     if (depth > ssl->verifyDepth) {
         *flags |= MBEDTLS_X509_BADCERT_OTHER;
         mprLog("error mbedtls", 4, "Certificate chain too long (depth %d exceeds limit %d)", depth, ssl->verifyDepth);
+    }
+    /*
+        MbedTLS checks only supplied CRLs. Require coverage for the peer issuer, or every issuer when
+        revokeChain is enabled.
+     */
+    if (ssl->revoke && (depth == 0 || ssl->revokeChain)) {
+        cfg = ssl->config;
+        for (crl = &cfg->revoke; crl; crl = crl->next) {
+            if (crl->version && crl->issuer_raw.len == crt->issuer_raw.len &&
+                memcmp(crl->issuer_raw.p, crt->issuer_raw.p, crt->issuer_raw.len) == 0) {
+                break;
+            }
+        }
+        if (!crl) {
+            *flags |= MBEDTLS_X509_BADCERT_OTHER;
+            mprLog("error mbedtls", 4, "No certificate revocation list for the issuer of the certificate at depth %d",
+                   depth);
+        }
     }
     return 0;
 }
@@ -18559,7 +19059,7 @@ static int getCipherSuite(MprSsl *ssl, int **ciphersResult, char **errorMsg)
     cchar *ciphers, *insecure;
     char  *cipher, *name, *next, buf[128];
     cint  *cp;
-    int   nciphers, i, *result, code;
+    int   nciphers, i, j, *result, code;
 
     result = 0;
     *ciphersResult = 0;
@@ -18572,7 +19072,7 @@ static int getCipherSuite(MprSsl *ssl, int **ciphersResult, char **errorMsg)
         /*
             Report ciphers chosen by user
          */
-        for (nciphers = 0, cp = mbedtls_cipher_list(); cp && *cp; cp++, nciphers++) {
+        for (nciphers = 0, next = sclone(ciphers); stok(next, ":, \t", &next) != 0; nciphers++) {
         }
         result = mprAlloc((nciphers + 1) * sizeof(int));
 
@@ -18587,7 +19087,10 @@ static int getCipherSuite(MprSsl *ssl, int **ciphersResult, char **errorMsg)
                     return MPR_ERR_BAD_ARGS;
                 }
             }
-            result[i++] = code;
+            for (j = 0; j < i && result[j] != code; j++) {}
+            if (j == i) {
+                result[i++] = code;
+            }
         }
         result[i] = 0;
     }
@@ -19410,6 +19913,12 @@ PUBLIC char *mprSearchForModule(cchar *filename)
 #endif
 
 /************************************* Defines ********************************/
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    #define asn1Length(s) ((ssize) ASN1_STRING_get_length(s))
+#else
+    #define asn1Length(s) ((ssize) ASN1_STRING_length(s))
+#endif
+
 /*
     Default ciphers from Mozilla (https://wiki.mozilla.org/Security/Server_Side_TLS).
     See cipher mappings at: https://wiki.mozilla.org/Security/Server_Side_TLS#Cipher_names_correspondence_table
@@ -19429,6 +19938,16 @@ PUBLIC char *mprSearchForModule(cchar *filename)
 #define OPENSSL_TLSV3_DEFAULT_CIPHERS "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
     #define OPENSSL_DEFAULT_CIPHERS   OPENSSL_TLSV3_DEFAULT_CIPHERS \
             ":ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-SHA384:ECDHE-RSA-AES256-SHA384:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256"
+
+/*
+    Default key exchange groups, used when ME_MPR_SSL_GROUPS is empty. Hybrid post-quantum ML-KEM is preferred where
+    available. Finite-field groups are omitted because ffdhe8192 costs the server about half a second per handshake.
+ */
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    #define OPENSSL_DEFAULT_GROUPS "?X25519MLKEM768:X25519:P-256:X448:P-384:P-521"
+#else
+    #define OPENSSL_DEFAULT_GROUPS "X25519:P-256:X448:P-384:P-521"
+#endif
 
 /*
     Map Iana names to OpenSSL names
@@ -19608,6 +20127,7 @@ static ssize    readOss(MprSocket *sp, void *buf, ssize len);
 static void     setSecured(MprSocket *sp);
 static int      setCertFile(SSL_CTX *ctx, cchar *certFile);
 static int      setKeyFile(SSL_CTX *ctx, cchar *keyFile);
+static int      clientHello(SSL *handle, int *al, void *arg);
 static int      sniHostname(SSL *ssl, int *al, void *arg);
 static int      upgradeOss(MprSocket *sp, MprSsl *ssl, cchar *requiredPeerName);
 static int      verifyPeerCertificate(int ok, X509_STORE_CTX *xctx);
@@ -19631,6 +20151,15 @@ PUBLIC int mprSslInit(void *unused, MprModule *module)
 {
     RandBuf randBuf;
 
+    /*
+        The default openssl.cnf may be writable by another account and can load any provider or engine module.
+        Load it only when ME_MPR_SSL_LOAD_CONFIG is defined. Must precede any other OpenSSL call.
+     */
+#if ME_MPR_SSL_LOAD_CONFIG
+    OPENSSL_init_ssl(OPENSSL_INIT_LOAD_CONFIG, NULL);
+#else
+    OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
+#endif
     randBuf.now = mprGetTime();
     randBuf.pid = getpid();
     RAND_seed((void*) &randBuf, sizeof(randBuf));
@@ -19670,9 +20199,13 @@ PUBLIC int mprSslInit(void *unused, MprModule *module)
 #if MPR_HAS_CRYPTO_ENGINE
         OSS_ALLOW_DEPRECATED
         ENGINE_load_builtin_engines();
+#if ME_MPR_SSL_LOAD_CONFIG
         ENGINE_add_conf_module();
+#endif
         OSS_END_DEPRECATED
+#if ME_MPR_SSL_LOAD_CONFIG
         CONF_modules_load_file(NULL, NULL, 0);
+#endif
 #endif
     }
     mprGlobalUnlock();
@@ -19732,7 +20265,7 @@ static int configOss(MprSsl *ssl, int flags, char **errorMsg)
     OpenConfig *cfg;
     X509_STORE *store;
     SSL_CTX    *ctx;
-    cchar      *key, *cipher;
+    cchar      *key, *cipher, *groups;
     uchar      resume[16];
     ulong      crlFlags;
     int        rc, rc13, verifyMode;
@@ -19818,6 +20351,12 @@ static int configOss(MprSsl *ssl, int flags, char **errorMsg)
             return MPR_ERR_CANT_INITIALIZE;
         }
     }
+    groups = *ME_MPR_SSL_GROUPS ? ME_MPR_SSL_GROUPS : OPENSSL_DEFAULT_GROUPS;
+    if (SSL_CTX_set1_groups_list(ctx, groups) != 1) {
+        *errorMsg = sfmt("Unable to set key exchange groups \"%s\"", groups);
+        SSL_CTX_free(ctx);
+        return MPR_ERR_CANT_INITIALIZE;
+    }
     verifyMode = !ssl->verifyPeer ? SSL_VERIFY_NONE : SSL_VERIFY_PEER;
     if (verifyMode != SSL_VERIFY_NONE) {
         if (ssl->caFile || ssl->caPath) {
@@ -19837,6 +20376,10 @@ static int configOss(MprSsl *ssl, int flags, char **errorMsg)
                     SSL_CTX_set_client_CA_list(ctx, certNames);
                 }
             }
+        } else if (flags & MPR_SOCKET_SERVER) {
+            *errorMsg = sclone("No defined certificate authority file");
+            SSL_CTX_free(ctx);
+            return MPR_ERR_CANT_INITIALIZE;
         } else if (!loadDefaultTrust(ctx)) {
             *errorMsg = sfmt("Unable to set default certificate locations");
             SSL_CTX_free(ctx);
@@ -19876,6 +20419,7 @@ static int configOss(MprSsl *ssl, int flags, char **errorMsg)
         Define callbacks
      */
     if (flags & MPR_SOCKET_SERVER) {
+        SSL_CTX_set_client_hello_cb(ctx, clientHello, NULL);
         SSL_CTX_set_tlsext_servername_callback(ctx, sniHostname);
     }
 
@@ -19890,10 +20434,11 @@ static int configOss(MprSsl *ssl, int flags, char **errorMsg)
     /*
         Define default OpenSSL options
         Ensure we generate a new private key for each connection
-        Disable SSLv2, SSLv3 and TLSv1 by default -- they are insecure.
+        SSLv2, SSLv3, TLS 1.0 and TLS 1.1 are end of life and stay disabled whatever the configured protocol set,
+        as they are with MbedTLS. The protocol mask selects between TLS 1.2 and TLS 1.3 only.
      */
     cfg->setFlags = SSL_OP_ALL | SSL_OP_SINGLE_DH_USE | SSL_OP_SINGLE_ECDH_USE | SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 |
-                    SSL_OP_NO_TLSv1;
+                    SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1;
 
     /*
         Configuration time controls
@@ -20361,7 +20906,7 @@ static ssize readOss(MprSocket *sp, void *buf, ssize len)
                 if (!sp->peerCert && SSL_session_reused(osp->handle)) {
                     checkPeerCertName(sp);
                 }
-                if (sp->ssl && smatch(sp->ssl->verifyPeer, "require") && !sp->peerCert) {
+                if (sp->ssl && sp->ssl->verifyPeer && !smatch(sp->ssl->verifyPeer, "optional") && !sp->peerCert) {
                     sp->errorMsg = sfmt("Required certificate not presented by client");
                     sp->flags |= MPR_SOCKET_EOF | MPR_SOCKET_CERT_ERROR;
                     return MPR_ERR_BAD_STATE;
@@ -20574,7 +21119,7 @@ static void putNameFields(MprBuf *buf, cchar *prefix, cchar *prefix2, const X509
         if (smatch(key, "emailAddress")) {
             key = "EMAIL";
         }
-        escapeField((cchar*) ASN1_STRING_get0_data(data), ASN1_STRING_length(data), value, sizeof(value));
+        escapeField((cchar*) ASN1_STRING_get0_data(data), asn1Length(data), value, sizeof(value));
         mprPutToBuf(buf, "%s%s%s=%s,", prefix, prefix2, key, value);
     }
 }
@@ -20727,7 +21272,7 @@ static ssize getCommonName(const X509_NAME *name, char *buf, ssize size)
     if ((entry = X509_NAME_get_entry(name, index)) == 0 || (data = X509_NAME_ENTRY_get_data(entry)) == 0) {
         return -1;
     }
-    len = min(ASN1_STRING_length(data), size - 1);
+    len = min(asn1Length(data), size - 1);
     memcpy(buf, ASN1_STRING_get0_data(data), len);
     buf[len] = '\0';
     return len;
@@ -21052,46 +21597,70 @@ static int verifyPeerCertificate(int ok, X509_STORE_CTX *xctx)
 }
 
 
-static int sniHostname(SSL *handle, int *ad, void *arg)
+/*
+    Return the host_name from the ClientHello server_name extension, or null if absent or malformed
+ */
+static char *getHelloServerName(SSL *handle)
+{
+    cuchar *p;
+    size_t remaining, len;
+
+    if (!SSL_client_hello_get0_ext(handle, TLSEXT_TYPE_server_name, &p, &remaining) || remaining < 5) {
+        return 0;
+    }
+    len = ((size_t) p[0] << 8) | p[1];
+    if (len != remaining - 2 || p[2] != TLSEXT_NAMETYPE_host_name) {
+        return 0;
+    }
+    len = ((size_t) p[3] << 8) | p[4];
+    if (len == 0 || len > remaining - 5) {
+        return 0;
+    }
+    return snclone((cchar*) &p[5], (ssize) len);
+}
+
+
+/*
+    Select the host's TLS configuration from the ClientHello. This runs before the protocol version is chosen and
+    before a session is resumed, so the host's protocol range applies and a session resumes only under the
+    configuration (session id context) that created it.
+ */
+static int clientHello(SSL *handle, int *al, void *arg)
 {
     MprSocket  *sp;
     MprSsl     *ssl;
     OpenSocket *osp;
     OpenConfig *cfg;
     SSL_CTX    *ctx;
-    cchar      *hostname;
 
-    if (!handle) {
-        return SSL_TLSEXT_ERR_NOACK;
+    if ((osp = (OpenSocket*) SSL_get_app_data(handle)) == 0) {
+        *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_CLIENT_HELLO_ERROR;
     }
-    osp = (OpenSocket*) SSL_get_app_data(handle);
     sp = osp->sock;
-
-    hostname = SSL_get_servername(handle, TLSEXT_NAMETYPE_host_name);
-
-    /*
-        Select the appropriate SSL for this hostname. Without a selector, the configured SSL serves every name.
-     */
     if (!sp->ssl->matchSsl) {
-        return SSL_TLSEXT_ERR_OK;
+        return SSL_CLIENT_HELLO_SUCCESS;
     }
-    if ((ssl = (sp->ssl->matchSsl)(sp, hostname)) == 0) {
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    if ((ssl = (sp->ssl->matchSsl)(sp, getHelloServerName(handle))) == 0) {
+        *al = SSL_AD_UNRECOGNIZED_NAME;
+        return SSL_CLIENT_HELLO_ERROR;
     }
     lock(ssl);
     if (configOss(ssl, sp->flags, &sp->errorMsg) < 0) {
         unlock(ssl);
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
+        *al = SSL_AD_INTERNAL_ERROR;
+        return SSL_CLIENT_HELLO_ERROR;
     }
     unlock(ssl);
 
     sp->ssl = ssl;
-    cfg = ssl->config;
+    cfg = osp->cfg = ssl->config;
     ctx = cfg->ctx;
     SSL_set_SSL_CTX(handle, ctx);
 
     /*
-        SSL_set_SSL_CTX switches the certificate, CA store and ciphers. Apply the rest of this host's policy too.
+        SSL_set_SSL_CTX switches the certificate, CA store, ciphers and session id context. Apply the rest of this
+        host's policy too.
      */
     SSL_set_verify(handle, SSL_CTX_get_verify_mode(ctx), SSL_CTX_get_verify_callback(ctx));
     SSL_set_verify_depth(handle, SSL_CTX_get_verify_depth(ctx));
@@ -21099,7 +21668,15 @@ static int sniHostname(SSL *handle, int *ad, void *arg)
     SSL_set_options(handle, SSL_CTX_get_options(ctx));
     SSL_set_min_proto_version(handle, SSL_CTX_get_min_proto_version(ctx));
     SSL_set_max_proto_version(handle, SSL_CTX_get_max_proto_version(ctx));
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
 
+
+/*
+    The host was selected by clientHello. Acknowledge the server name.
+ */
+static int sniHostname(SSL *handle, int *ad, void *arg)
+{
     return SSL_TLSEXT_ERR_OK;
 }
 
@@ -21284,7 +21861,7 @@ static ME_INLINE bool isSep(MprFileSystem *fs, int c)
 
 static ME_INLINE bool hasDrive(MprFileSystem *fs, cchar *path)
 {
-    char *cp, *endDrive;
+    cchar *cp, *endDrive;
 
     assert(fs);
     assert(path);
@@ -21307,7 +21884,7 @@ static ME_INLINE bool hasDrive(MprFileSystem *fs, cchar *path)
  */
 static ME_INLINE bool isAbsPath(MprFileSystem *fs, cchar *path)
 {
-    char *cp, *endDrive;
+    cchar *cp, *endDrive;
 
     assert(fs);
     assert(path);
@@ -21371,7 +21948,7 @@ static ME_INLINE bool isFullPath(MprFileSystem *fs, cchar *path)
  */
 static ME_INLINE bool isRoot(MprFileSystem *fs, cchar *path)
 {
-    char *cp;
+    cchar *cp;
 
     if (isAbsPath(fs, path)) {
         cp = firstSep(fs, path);
@@ -22815,6 +23392,7 @@ PUBLIC bool mprIsPathSeparator(cchar *path, cchar c)
 PUBLIC char *mprJoinPath(cchar *path, cchar *other)
 {
     MprFileSystem *pfs, *ofs;
+    cchar         *sp;
     char          *join, *drive, *cp;
     int           sep;
 
@@ -22841,10 +23419,10 @@ PUBLIC char *mprJoinPath(cchar *path, cchar *other)
     if (path == NULL || *path == '\0') {
         return mprNormalizePath(other);
     }
-    if ((cp = firstSep(pfs, path)) != 0) {
-        sep = *cp;
-    } else if ((cp = firstSep(ofs, other)) != 0) {
-        sep = *cp;
+    if ((sp = firstSep(pfs, path)) != 0) {
+        sep = *sp;
+    } else if ((sp = firstSep(ofs, other)) != 0) {
+        sep = *sp;
     } else {
         sep = defaultSep(ofs);
     }
@@ -23497,7 +24075,7 @@ PUBLIC char *mprTrimPathExt(cchar *path)
 PUBLIC char *mprTrimPathDrive(cchar *path)
 {
     MprFileSystem *fs;
-    char          *cp, *endDrive;
+    cchar         *cp, *endDrive;
 
     fs = mprLookupFileSystem(path);
     if (fs->hasDriveSpecs) {
@@ -24376,14 +24954,8 @@ PUBLIC char *mprPrintfCore(char *buf, ssize maxsize, cchar *spec, va_list args)
                 break;
 
             /*
-                The %n conversion is deliberately not implemented. It is the only printf
-                conversion that writes through a caller-supplied pointer, so any format string
-                that an attacker can influence becomes a write-what-where primitive. MPR has its
-                own formatter, so neither platform defence applies: not the glibc _FORTIFY_SOURCE
-                %n check, nor the MSVC CRT, which has refused %n by default since VS2005 unless
-                _set_printf_count_output() re-enables it.
-                'n' is mapped to CLASS_NORMAL in classMap, so "%n" emits a literal "n" - the same
-                treatment any other unknown conversion gets - and consumes no vararg.
+                The %n conversion is deliberately not implemented because it writes through a caller-supplied
+                pointer. 'n' maps to CLASS_NORMAL in classMap, so "%n" emits a literal "n" and consumes no vararg.
              */
 
             case 'p':       /* Pointer */
@@ -26360,6 +26932,8 @@ PUBLIC MprWaitHandler *mprAddSocketHandler(MprSocket *sp, int mask, MprDispatche
     if (sp->fd == INVALID_SOCKET) {
         return 0;
     }
+    //  The handler can fire on another thread before it is assigned, so a proc that tests sp->handler must lock
+    lock(sp);
     if (sp->handler) {
         mprDestroyWaitHandler(sp->handler);
     }
@@ -26370,6 +26944,7 @@ PUBLIC MprWaitHandler *mprAddSocketHandler(MprSocket *sp, int mask, MprDispatche
         mask |= MPR_WRITABLE;
     }
     sp->handler = mprCreateWaitHandler((int) sp->fd, mask, dispatcher, proc, data, flags);
+    unlock(sp);
     return sp->handler;
 }
 
@@ -26805,15 +27380,14 @@ PUBLIC MprSocket *mprAcceptSocket(MprSocket *listen)
     /*
         Limit the number of simultaneous clients
      */
-    lock(ss);
-    if (++ss->numAccept > ss->maxAccept) {
-        unlock(ss);
+    // Decrements are lock-free atomic adds, so the increment must be atomic too
+    mprAtomicAdd(&ss->numAccept, 1);
+    if (ss->numAccept > ss->maxAccept) {
         mprLog("error mpr socket", 2, "Socket layer rejecting connection, too many client connections (%d/%d)",
                ss->numAccept, ss->maxAccept);
         mprCloseSocket(nsp, 0);
         return 0;
     }
-    unlock(ss);
 
 #if !ME_WIN_LIKE && !VXWORKS
     // Prevent children inheriting this socket
@@ -26841,9 +27415,13 @@ PUBLIC MprSocket *mprAcceptSocket(MprSocket *listen)
      */
     saddr = (struct sockaddr*) &saddrStorage;
     saddrlen = sizeof(saddrStorage);
-    getsockname(fd, saddr, &saddrlen);
+    acceptIp[0] = '\0';
     acceptPort = 0;
-    getSocketIpAddr(saddr, saddrlen, acceptIp, sizeof(acceptIp), &acceptPort);
+    if (getsockname(fd, saddr, &saddrlen) != 0 ||
+        getSocketIpAddr(saddr, saddrlen, acceptIp, sizeof(acceptIp), &acceptPort) != 0) {
+        acceptIp[0] = '\0';
+        acceptPort = 0;
+    }
     nsp->acceptIp = sclone(acceptIp);
     nsp->acceptPort = acceptPort;
     return nsp;
@@ -27110,7 +27688,9 @@ static ssize localSendfile(MprSocket *sp, MprFile *file, MprOff offset, ssize le
 {
     char buf[ME_BUFSIZE];
 
-    mprSeekFile(file, SEEK_SET, (int) offset);
+    if (offset < 0 || mprSeekFile(file, SEEK_SET, offset) != offset) {
+        return MPR_ERR_CANT_READ;
+    }
     len = min(len, (ssize) sizeof(buf));
     if ((len = mprReadFile(file, buf, len)) < 0) {
         return MPR_ERR_CANT_READ;
@@ -28091,7 +28671,9 @@ PUBLIC void mprSetSslCiphers(MprSsl *ssl, cchar *ciphers)
 
 PUBLIC void mprSetSslDevice(MprSsl *ssl, cchar *device)
 {
-    ssl->device = sclone(device);
+    if (ssl) {
+        ssl->device = sclone(device);
+    }
 }
 
 
@@ -28353,7 +28935,8 @@ PUBLIC char *schr(cchar *s, int c)
     if (s == 0) {
         return 0;
     }
-    return strchr(s, c);
+    //  As strchr, the result points into the caller's string
+    return (char*) strchr(s, c);
 }
 
 
@@ -28912,7 +29495,7 @@ PUBLIC char *srchr(cchar *s, int c)
     if (s == 0) {
         return 0;
     }
-    return strrchr(s, c);
+    return (char*) strrchr(s, c);
 }
 
 
@@ -29720,15 +30303,18 @@ PUBLIC int mprStartOsThread(cchar *name, void *proc, void *data, MprThread *tp)
     }
     #elif VXWORKS
     {
-        int taskHandle, pri;
+        TASK_ID taskHandle;
+        int     pri;
 
         taskPriorityGet(taskIdSelf(), &pri);
         taskHandle = taskSpawn(name, pri, VX_FP_TASK, stackSize, (FUNCPTR) proc, (_Vx_usr_arg_t) data,
                                0, 0, 0, 0, 0, 0, 0, 0, 0);
-        if (taskHandle < 0) {
+        if (taskHandle == TASK_ID_ERROR) {
             return MPR_ERR_CANT_INITIALIZE;
         }
-        tp->osThread = taskHandle;
+        if (tp) {
+            tp->osThread = (MprOsThread) taskHandle;
+        }
     }
     #else /* UNIX */
     {
@@ -32068,8 +32654,6 @@ static int getNumOrSym(char **token, int sep, int kind, int *isAlpah)
     char *cp;
     int  num;
 
-    assert(token && *token);
-
     if (token == NULL || *token == NULL || **token == '\0') {
         // The caller reads the out-parameter unconditionally, so every exit must write it
         *isAlpah = 0;
@@ -32755,9 +33339,13 @@ PUBLIC void mprWriteToOsLog(cchar *message, int level)
 }
 
 
+/*
+    VxWorks has no process ids. The task id stands in for getpid and is only an identifier for names and logs, so the
+    low bits are kept on LP64.
+ */
 PUBLIC pid_t mprGetPid(void)
 {
-    return (pid_t) taskIdSelf();
+    return (pid_t) (intptr_t) taskIdSelf();
 }
 
 
@@ -32950,11 +33538,14 @@ static MprWaitHandler *initWaitHandler(MprWaitHandler *wp, int fd, int mask, Mpr
     wp->service = ws;
     wp->flags = flags;
 
+#if ME_EVENT_NOTIFIER == MPR_EVENT_SELECT || ME_EVENT_NOTIFIER == MPR_EVENT_SELECT_PIPE
+    //  Only select is bounded by FD_SETSIZE. Epoll and kqueue handle as many descriptors as the process may open.
     if (mprGetListLength(ws->handlers) >= FD_SETSIZE) {
         mprLog("error mpr event", 1,
                "Too many io handlers: FD_SETSIZE %d, increase FD_SETSIZE or reduce limits", FD_SETSIZE);
         return 0;
     }
+#endif
 #if ME_UNIX_LIKE || VXWORKS
 #if ME_EVENT_NOTIFIER == MPR_EVENT_SELECT
     if (fd >= FD_SETSIZE) {
@@ -33064,6 +33655,12 @@ static void ioEvent(void *data, MprEvent *event)
     }
     assert(event->handler);
 
+    /*
+        A queued event can outlive its handler. The descriptor may already belong to another dispatcher.
+     */
+    if (event->handler->fd == INVALID_SOCKET) {
+        return;
+    }
     event->handler->proc(data, event);
 }
 

@@ -147,6 +147,13 @@ struct HttpWebSocket;
 #ifndef ME_HTTP_DEFAULT_METHODS
     #define ME_HTTP_DEFAULT_METHODS       "GET,POST"     /**< Default methods for routes */
 #endif
+#ifndef ME_HTTP_REJECTED_LINE
+    #define ME_HTTP_REJECTED_LINE         256            /**< Bytes of a refused request line kept for the log */
+#endif
+#ifndef ME_HTTP_SCRIPT_EXTENSIONS
+    /**< Script extensions a route that serves files by default answers as missing rather than as source */
+    #define ME_HTTP_SCRIPT_EXTENSIONS     "exe cgi cgi-nph out bat cmd pl py php esp"
+#endif
 #ifndef ME_HTTP_PORT
     #define ME_HTTP_PORT                  80
 #endif
@@ -261,16 +268,16 @@ struct HttpWebSocket;
 #ifndef ME_MAX_SESSIONS
     #define ME_MAX_SESSIONS            100               /**< Maximum concurrent sessions */
 #endif
+#ifndef ME_MAX_SESSIONS_PER_USER
+    #define ME_MAX_SESSIONS_PER_USER   10                /**< Maximum sessions per user (0 for none) */
+#endif
 #ifndef ME_MAX_SESSION_HASH
     #define ME_MAX_SESSION_HASH        31                /**< Hash table for session data */
 #endif
 #ifndef ME_HTTP_CASE_INSENSITIVE_FS
 /*
-    SECURITY: on a case-insensitive filesystem the authorization decision and the open() must
-    agree about path identity. If they do not, an upper-case spelling of a protected URI misses
-    the route that guards it and is served by whatever route matches next. Set for the platforms
-    whose filesystems fold case by default; a deployer with a case-sensitive volume on macOS, or
-    a vfat document root on Linux, can override.
+    Authorization and open() must agree about path identity on a case-insensitive filesystem, else an upper-case
+    spelling of a protected URI misses its route. Set for platforms that fold case by default. Deployers may override.
  */
     #if ME_WIN_LIKE || MACOSX
         #define ME_HTTP_CASE_INSENSITIVE_FS 1
@@ -287,8 +294,7 @@ struct HttpWebSocket;
 #endif
 #ifndef HTTP_SESSION_ID_BYTES
 /*
-    Random bytes in a session identifier. This is the entire strength of the session bearer
-    token. OWASP ASVS 3.2.2 requires at least 64 bits; 128 leaves margin. Do not reduce.
+    Random bytes in a session identifier. This is the entire strength of the session token. Do not reduce.
  */
     #define HTTP_SESSION_ID_BYTES      16                /**< Random bytes in a session id (128 bits) */
 #endif
@@ -637,8 +643,8 @@ PUBLIC int64 httpMonitorNetEvent(struct HttpNet *net, int counter, int64 adj);
 
 /**
     Check that a configuration item needing the monitor can be enforced
-    @description Client, connection, request and process limits and monitors are counted by the monitor, which is
-        compiled only when ME_HTTP_DEFENSE is enabled. Without it they are refused rather than silently ignored.
+    @description Client, connection, request and process limits and monitors need the monitor, which is compiled
+        only when ME_HTTP_DEFENSE is enabled. Without it they are refused.
     @param name Directive or property name to report
     @return Zero if the monitor is available, otherwise a negative MPR error code after logging the reason
     @ingroup HttpMonitor
@@ -745,6 +751,18 @@ PUBLIC int httpAddRemedies(void);
 PUBLIC MprTicks httpGetTicks(cchar *value);
 PUBLIC uint64 httpGetNumber(cchar *value);
 PUBLIC int httpGetInt(cchar *value);
+
+/**
+    Read a configuration byte size into an ssize
+    @description Converts a size with an optional unit suffix (K, MB, GB) and refuses a value that does not fit
+        the platform's ssize. "unlimited" is the largest representable size.
+    @param value String size to convert
+    @param size Receives the size in bytes
+    @return Zero if the size fits, otherwise MPR_ERR_WONT_FIT
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC int httpGetSize(cchar *value, ssize *size);
 PUBLIC void httpPruneMonitors(void);
 PUBLIC HttpAddress *httpMonitorAddress(struct HttpNet *net, int counterIndex);
 
@@ -801,6 +819,7 @@ typedef struct HttpTrace {
     int backupCount;                                    /**< Trace logger backup count */
     int backupCheck;                                    /**< Writes since the log size was last checked */
     bool writeError;                                    /**< The last write to the log failed */
+    bool restart;                                       /**< Rotation failed: the next open truncates the log in place */
     int flags;                                          /**< Trace control flags (append|anew) */
     int level;                                          /**< Trace level */
     MprOff size;                                        /**< Max log size */
@@ -1540,7 +1559,7 @@ PUBLIC int httpSetPlatformDir(cchar *platform);
 /**
     Define a Http proxy host to use for all client connect requests.
     @description Define a http proxy host to communicate via when accessing the net.
-    @param host Proxy host name or IP address
+    @param host Proxy host name or IP address. Set to NULL or "" to stop using a proxy.
     @param port Proxy host port number.
     @ingroup Http
     @stability Stable
@@ -1647,6 +1666,11 @@ PUBLIC void httpGetStats(HttpStats *sp);
 /************************************* Limits *********************************/
 /**
     Http limits
+    @description Each route has a limits object that applies once a request has been routed to it. A limit consumed
+        before routing is read from the limits of the endpoint's first host default route, and a value set on any
+        other route is not applied. These are: clientMax, connectionsMax, connectionsPerClientMax,
+        requestsPerClientMax, headerMax, headerSize, uriSize, keepAliveMax, requestParseTimeout and the HTTP/2
+        frameSize, hpackMax, streamsMax, txStreamsMax and window. The JSON configuration refuses them in other routes.
     @defgroup HttpLimits HttpLimits
     @see HttpLimits httpInitLimits httpCreateLimits httpEaseLimits
     @stability Internal
@@ -1676,7 +1700,12 @@ typedef struct HttpLimits {
     MprOff rxFormSize;                  /**< Maximum buffered form/JSON body size. Route limits can lower but cannot
                                            raise the default read limit. */
     int sessionMax;                     /**< Maximum number of sessions. When full, the least recently accessed
-                                           anonymous session is evicted first */
+                                           anonymous session of the client holding the most sessions is evicted
+                                           first. A route limit below the host limit bounds only the sessions that
+                                           route creates */
+    int sessionsPerUserMax;             /**< Maximum number of sessions for one authenticated user. A login that would
+                                           exceed it first evicts that user's least recently accessed sessions, so
+                                           one account cannot displace the sessions of others. Zero for no limit. */
     MprTicks sessionTimeout;            /**< Time a session can persist (msec) */
     MprOff txBodySize;                  /**< Maximum size of transmission body content */
     MprOff uploadSize;                  /**< Maximum size of an uploaded file */
@@ -1698,7 +1727,7 @@ typedef struct HttpLimits {
     int hpackMax;                       /**< HTTP/2 maximum size of the hpack header table */
     int streamsMax;                     /**< HTTP/2 maximum number of streams per connection (both peer and self
                                            initiated) */
-    int txStreamsMax;                   /**< HTTP/2 maximum number of streams the peer will permit per connection */
+    int txStreamsMax;                   /**< HTTP/2 initial maximum streams the peer permits per connection */
     int window;                         /**< HTTP/2 Initial rx window size (size willing to receive) */
 #endif
 } HttpLimits;
@@ -2909,6 +2938,17 @@ PUBLIC bool httpIsRedactedHeader(cchar *name);
 PUBLIC bool httpIsToken(cchar *str);
 
 /**
+    Test if a string is a valid header field value
+    @description RFC 9110 5.5: a field value holds visible characters, obs-text, space and horizontal tab. Every
+        protocol parser and the header writer apply this one test.
+    @param value Field value to test
+    @return True if value contains no control character other than horizontal tab
+    @ingroup HttpTx
+    @stability Evolving
+ */
+PUBLIC bool httpIsFieldValue(cchar *value);
+
+/**
     Test if a header is a hop-by-hop field
     @description Hop-by-hop fields describe a single connection and must not be forwarded by a proxy or
     stored by a cache (RFC 9110 7.6.1). These are Connection, Keep-Alive, Proxy-Authenticate,
@@ -3526,6 +3566,8 @@ typedef struct HttpNet {
     HttpFrame *frame;                       /**< Current frame being parsed */
     MprTicks h2ResetWindowStart;            /**< Start of HTTP/2 reset-rate window */
     int h2PeerStreams;                      /**< Peer-created streams in reset-rate window */
+    int headerStreamID;                     /**< Stream of the open HTTP/2 header block, zero if none */
+    int peerStreamsMax;                     /**< Maximum streams the peer permits this side to open */
     int h2ResetFrames;                      /**< RST_STREAM frames in reset-rate window */
 #endif
 
@@ -3536,6 +3578,8 @@ typedef struct HttpNet {
     MprEvent *timeoutEvent;                 /**< Connection or request timeout event */
     MprEvent *workerEvent;                  /**< Event for running connection via a worker thread (used by ejs) */
     MprTicks lastActivity;                  /**< Last activity on the connection */
+    MprTicks lastStreamActivity;            /**< Last time a stream was added to or removed from the connection */
+    MprTicks started;                       /**< When the connection was created (ticks) */
     MprOff bytesWritten;                    /**< Total bytes written */
     MprOff bytesTraced;                     /**< Received bytes offered to the packet trace */
     HttpNetCallback callback;               /**< Network event callback */
@@ -3565,7 +3609,6 @@ typedef struct HttpNet {
     bool http2 : 1;                         /**< Enable http 2 */
     bool init : 1;                          /**< Settings frame has been sent and network is ready to use */
     bool ownDispatcher : 1;                 /**< Using own dispatcher and should destroy when closing */
-    bool parsingHeaders : 1;                /**< Parsing HTTP/2 headers */
     bool push : 1;                          /**< Receiver will accept push */
     bool receivedGoaway : 1;                /**< Received goaway frame */
     bool secure : 1;                        /**< Using https */
@@ -3866,7 +3909,7 @@ PUBLIC void httpBindSocket(HttpNet *net, MprSocket *sock);
 PUBLIC void httpNetClosed(HttpNet *net);
 PUBLIC void httpUsePrimary(HttpNet *net);
 PUBLIC void httpUseWorker(HttpNet *net, MprDispatcher *dispatcher, MprEvent *event);
-PUBLIC void httpSetupWaitHandler(HttpNet *net, int eventMask);
+PUBLIC int httpSetupWaitHandler(HttpNet *net, int eventMask);
 
 /********************************** HttpStream *********************************/
 /**
@@ -4003,6 +4046,7 @@ typedef struct HttpStream {
     struct HttpHost *host;                  /**< Host object (if relevant) */
 
     MprTicks started;                       /**< When the request started (ticks) */
+    MprTicks parseStarted;                  /**< When the first byte of the request arrived (ticks), zero while idle */
     MprTicks lastActivity;                  /**< Last activity on the connection */
     MprEvent *timeoutEvent;                 /**< Connection or request timeout event */
     HttpTrace *trace;                       /**< Tracing configuration */
@@ -4068,6 +4112,19 @@ typedef struct HttpStream {
     @stability Stable
  */
 PUBLIC void httpAddInputEndPacket(HttpStream *stream, HttpQueue *q);
+
+/**
+    Add an END packet to the input queue because the transport has ended
+    @description A body still expecting bytes, such as one delimited by the end of the connection, is complete only
+        if the transport ended cleanly. If the socket reports an error (such as a TLS close without close_notify) the
+        stream fails with an incomplete body error and no END packet is added. Other bodies end as for
+        #httpAddInputEndPacket.
+    @param stream HttpStream stream object created via #httpCreateStream
+    @param q Queue to receive the packet
+    @ingroup HttpStream
+    @stability Evolving
+ */
+PUBLIC void httpAddInputEndAtEof(HttpStream *stream, HttpQueue *q);
 
 /**
     Emit an error message for a badly formatted request
@@ -4840,6 +4897,7 @@ typedef struct HttpAuth {
     HttpAuthType *type;                     /**< Authorization protocol type (basic|digest|form|custom)*/
     HttpAuthStore *store;                   /**< Authorization password backend (system|file|custom)*/
     HttpVerifyUser verifyUser;              /**< Password verification */
+    MprList *formRoutes;                    /**< Login routes created by httpSetAuthFormDetails */
 } HttpAuth;
 
 /**
@@ -5355,7 +5413,7 @@ typedef struct HttpCache {
         Select HTTP_CACHE_RESET to first reset existing caching configuration for this route.
         \n\n
         Select HTTP_CACHE_SERVER to define the server-side caching mode. Server cache entries are keyed by host: the
-        route canonical name (#httpSetRouteCanonicalName) when set, otherwise the lower-cased request host. Set a
+        route canonical name (#httpSetRouteCanonicalName) when set, otherwise the lower-cased request host with any port. Set a
         canonical name or vhost ServerName so a client chosen Host header cannot multiply cache entries.
         \n\n
         Select HTTP_CACHE_UNIQUE to uniquely cache requests with different request parameters.
@@ -5613,6 +5671,9 @@ PUBLIC void httpFreeRegex(HttpPattern *pat);
 #define HTTP_ROUTE_FOLLOW_SYMLINKS   0x1000000      /**< Follow symbolic links under the documents directory */
 #define HTTP_ROUTE_SERVE_SENSITIVE   0x2000000      /**< Serve version control, backup and editor files */
 #define HTTP_ROUTE_REQUIRE_SECURE    0x4000000      /**< secureCondition denies an insecure request, not the route */
+#define HTTP_ROUTE_RECHECK_SPELLING  0x8000000      /**< Non-ASCII literal path: re-test its spelling per request */
+#define HTTP_ROUTE_DOCUMENTS_SET     0x10000000     /**< Documents directory was configured, not defaulted to the home */
+#define HTTP_ROUTE_SECURE_COOKIE     0x20000000     /**< Cookies are secure: TLS is terminated by a front proxy */
 
 /*
     Route hook types
@@ -5646,6 +5707,7 @@ PUBLIC void httpSetRouteCallback(struct HttpRoute *route, HttpRouteCallback proc
 typedef struct HttpRoute {
     /* Ordered for debugging */
     struct HttpRoute *parent;               /**< Parent route */
+    int children;                           /**< Routes, aliases and virtual hosts created inside this route */
     char *pattern;                          /**< Original matching URI pattern for the route (includes prefix) */
     char *startSegment;                     /**< First starting literal segment of pattern */
     char *startWith;                        /**< Starting literal portion of pattern */
@@ -5660,6 +5722,7 @@ typedef struct HttpRoute {
     char *envPrefix;                        /**< Environment strings prefix */
     MprList *indexes;                       /**< Directory index documents */
     HttpStage *handler;                     /**< Fixed handler */
+    HttpAction action;                      /**< Action bound to this route (not inherited), used by actionHandler */
 
     int nextGroup;                          /**< Next route with a different startWith */
     int responseStatus;                     /**< Response status code */
@@ -5734,7 +5797,7 @@ typedef struct HttpRoute {
 
     struct MprSsl *ssl;                     /**< SSL configuration */
     char *webSocketsProtocol;               /**< WebSockets sub-protocol */
-    cchar *webSocketsOrigin;                /**< Permitted WebSocket handshake origins. Null means same origin */
+    cchar *webSocketsOrigin;                /**< Extra permitted WebSocket origins (same origin always permitted) */
     MprTicks webSocketsPingPeriod;          /**< Time between pings (msec) */
 
 } HttpRoute;
@@ -6087,6 +6150,9 @@ PUBLIC int httpAddRouteLanguageSuffix(HttpRoute *route, cchar *language, cchar *
     @param mappings List of new file extensions to consider. This may include a "${1}" token to replace the
         previous extension. The extensions are searched in order and the first matching extensions for which there is
         an existing file will be selected. For example: "${1}.gz, min.${1}.gz, min.${1}".
+        A compressed mapped file (gz or br) whose base file exists is served only in place of that base file. A request
+        for it by its own name is answered as not found, so a route that protects the base name also protects its
+        compressed variants. Uncompressed variants such as "min.${1}" remain directly addressable.
     @ingroup HttpRoute
     @stability Stable
  */
@@ -6206,11 +6272,24 @@ PUBLIC void httpClearRouteStages(HttpRoute *route, int direction);
     @param pattern Pattern to match URIs
     @param path File system directory containing documents for this route
     @param status Http redirect status for matching requests. Set to zero if not using redirects
-    @return Allocated HttpRoute object
+    @return Allocated HttpRoute object, or null if the pattern cannot be compiled by this build
     @ingroup HttpRoute
     @stability Stable
  */
 PUBLIC HttpRoute *httpCreateAliasRoute(HttpRoute *parent, cchar *pattern, cchar *path, int status);
+
+/**
+    Check that an access control directive precedes the routes created inside its route
+    @description A nested route, alias, redirect or virtual host copies the enclosing route's authentication and
+        address controls when it is created. A control configured after it is not inherited, so a configuration
+        that orders them that way is refused rather than started with the nested routes unprotected.
+    @param route Route the directive configures
+    @param directive Directive or key name for the diagnostic
+    @return Zero if no route has been created inside the route, otherwise MPR_ERR_BAD_STATE
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC int httpCheckRouteAccessOrder(HttpRoute *route, cchar *directive);
 
 /**
     Create a configured route
@@ -6246,11 +6325,12 @@ PUBLIC HttpRoute *httpCreateInheritedRoute(HttpRoute *route);
 /**
     Create a route for use with the Action Handler
     @description This call creates a route inheriting from a parent route. The new route is configured for use with the
-        actionHandler and the given callback procedure.
+        actionHandler and the given callback procedure. The action is bound to the route and runs only for requests
+        matched by it. It is not registered with #httpDefineAction, so other routes cannot reach it.
     @param parent Parent route from which to inherit
     @param pattern Pattern to match URIs
     @param action Action to invoke
-    @return Newly created route
+    @return Newly created route, or NULL if the pattern cannot be compiled
     @ingroup HttpRoute
     @stability Stable
  */
@@ -6277,7 +6357,7 @@ PUBLIC HttpRoute *httpCreateRoute(struct HttpHost *host);
     @param target Route target string expression. This is used by handlers to determine the physical or virtual resource
         to serve.
     @param source Source file pattern containing the resource to activate or serve.
-    @return Created route.
+    @return Created route, or NULL if the pattern cannot be compiled.
     @ingroup HttpRoute
     @stability Stable
  */
@@ -6368,6 +6448,19 @@ PUBLIC cchar *httpGetDir(HttpRoute *route, cchar *name);
     @stability Stable
  */
 PUBLIC bool httpGetBoolToken(cchar *tok);
+
+/**
+    Parse a boolean token strictly
+    @description Recognizes "on", "true", "enable", "yes" and "1" as true, and "off", "false", "disable", "no" and
+        "0" as false (case insensitive). Any other token is an error, so a misspelled security directive is not
+        silently read as false.
+    @param tok Token to parse
+    @param value Set to the parsed value when the token is recognized
+    @return Zero if the token is recognized, otherwise MPR_ERR_BAD_ARGS
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC int httpParseBoolToken(cchar *tok, bool *value);
 
 /**
     Get extra route data
@@ -6524,7 +6617,7 @@ PUBLIC cchar *httpMapContent(HttpStream *stream, cchar *filename);
     \n\n
     If route maps have been defined, the filename may be mapped to a preferred compressed or minified filename to serve.
     \n\n
-    After computing the filename, this routine calls #httpSetFilename to set the HttpTx.filename, ext, etag and fileInfo
+    After computing the filename, this routine calls #httpSetFilename to set the HttpTx.filename, ext and fileInfo
     fields. If a filename has already been defined by a prior call to httpMapFile or #httpSetFilename, this routine will
     do nothing.  To reset a prior filename, use #httpSetFilename with a null argument.
     @param stream HttpStream stream object
@@ -6686,13 +6779,15 @@ PUBLIC void httpSetRouteDocuments(HttpRoute *route, cchar *path);
     corrupted. Defining a unique prefix for such parameters ensures they have their own namespace.
     The default prefix is "CGI_". An empty prefix lets a client parameter set any environment variable that is not
     on the deny list, including variables an interpreter or FastCGI application reads (such as PHP_VALUE), so the
-    prefix should never be empty.
+    prefix must never be empty. A prefix that begins with "HTTP_" (the namespace of request headers) or that names a
+    denied variable is also refused.
     @param route Route to modify
     @param prefix Prefix to use in front of environment variables for URI and form parameters.
+    @return Zero if the prefix is accepted, otherwise MPR_ERR_BAD_ARGS and the route prefix is unchanged
     @ingroup HttpRoute
     @stability Stable
  */
-PUBLIC void httpSetRouteEnvPrefix(HttpRoute *route, cchar *prefix);
+PUBLIC int httpSetRouteEnvPrefix(HttpRoute *route, cchar *prefix);
 
 /**
     Define whether shell special characters are escaped in environment variables
@@ -6816,13 +6911,36 @@ PUBLIC void httpSetRouteCookie(HttpRoute *route, cchar *cookie);
 PUBLIC void httpSetRouteCookiePersist(HttpRoute *route, int enable);
 
 /**
+    Treat requests as secure for cookie attributes
+    @description Use when the server listens on plain HTTP behind a front proxy that terminates TLS. Cookies then
+    carry the Secure attribute and may use SameSite=None. The X-Forwarded-Proto header is not consulted.
+    @param route Route to modify
+    @param enable Set to true to enable
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC void httpSetRouteCookieSecure(HttpRoute *route, bool enable);
+
+/**
+    Test if cookies for the request are secure
+    @description True if the request arrived over TLS or the route declares TLS is terminated by a front proxy.
+    @param stream Stream object
+    @return True if cookies may carry the Secure attribute
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC bool httpIsCookieSecure(HttpStream *stream);
+
+/**
     Set the session cookie SameSite property.
     @param route Route to modify
-    @param value Set to "lax", "strict" or NULL/empty.
+    @param value Set to "lax", "strict", "none" or NULL/empty for the default of "lax".
+    @return Zero if successful, otherwise MPR_ERR_BAD_ARGS for a value that is none of these. The caller must then
+        refuse the configuration rather than continue with the default.
     @ingroup HttpRoute
     @stability Stable
  */
-PUBLIC void httpSetRouteCookieSame(HttpRoute *route, cchar *value);
+PUBLIC int httpSetRouteCookieSame(HttpRoute *route, cchar *value);
 
 /**
     Set the route pattern
@@ -6876,8 +6994,8 @@ PUBLIC void httpSetRoutePreserveFrames(HttpRoute *route, bool on);
     @param route Route to modify
     @param origins Comma or space separated list of origins, such as "https://app.example.com
        https://admin.example.com".
-        Each origin is a scheme, host and optional port with no path. Set to "*" to permit any origin. Set to null to
-        restore the same-origin default.
+        Each origin is a scheme, host and optional port with no path. The server's own origin is always permitted in
+        addition to the list. Set to "*" to permit any origin. Set to null to clear the list.
     @ingroup HttpRoute
     @stability Evolving
  */
@@ -7120,6 +7238,7 @@ PUBLIC char *httpExpandVars(HttpStream *stream, cchar *str);
 #define HTTP_SESSION_IP       "__IP__"          /**< Connection IP address - prevents session hijack */
 #define HTTP_SESSION_AUTHTYPE "__AUTHTYPE__"    /**< Authentication protocol that established the session */
 #define HTTP_SESSION_AUTHID   "__AUTHID__"      /**< Realm, store and stored credential that established the session */
+#define HTTP_SESSION_SCOPE    "__SCOPE__"       /**< Session limits that admitted the session */
 
 /**
     Session state object
@@ -7159,6 +7278,19 @@ PUBLIC HttpSession *httpAllocSession(HttpStream *stream, cchar *id, MprTicks lif
     @stability Internal
  */
 PUBLIC HttpSession *httpCreateSession(HttpStream *stream);
+
+/**
+    Create a session object for an authenticated user.
+    @description This call creates a fresh session as #httpCreateSession does, after first evicting the least recently
+        accessed sessions of the same user so that the user holds fewer than HttpLimits.sessionsPerUserMax sessions.
+        The caller then binds the session to the user by setting the HTTP_SESSION_USERNAME session variable.
+    @param stream Http stream object
+    @param username Authenticated username that will own the session
+    @return A session state object, or null if a session could not be created
+    @ingroup HttpSession
+    @stability Internal
+ */
+PUBLIC HttpSession *httpCreateUserSession(HttpStream *stream, cchar *username);
 
 /**
     Destroy a session state object.
@@ -7411,6 +7543,9 @@ typedef struct HttpRx {
                                              */
     cchar *extraPath;                       /**< Extra path information (CGI|PHP) */
     MprOff bytesUploaded;                   /**< Length of uploaded content by user */
+    MprOff uploadFormLength;                /**< Length of the urlencoded form body the upload filter forwarded in
+                                                 place of the multipart body (ENV: CONTENT_LENGTH). -1 if the upload
+                                                 filter is not rewriting the body */
     MprOff bytesRead;                       /**< Cumulative length of body content received (includes bytesUploaded).
                                                  Maintained by the protocol filters as body data is decoded and
                                                  checked against rxBodySize/rxFormSize by httpCheckBodySize */
@@ -7487,6 +7622,7 @@ typedef struct HttpRx {
     cchar *originalMethod;                  /**< Original method from the client */
     cchar *origin;                          /**< Origin header (not used) */
     cchar *originalUri;                     /**< Original URI passed by the client */
+    cchar *rejectedLine;                    /**< Request line refused before its method and URI were parsed */
     cchar *paramString;                     /**< Cached param data as a string */
     cchar *pragma;                          /**< Pragma header */
     char *protocol;                         /**< Request protocol: HTTP/1.0 or HTTP/1.1 */
@@ -7637,6 +7773,19 @@ PUBLIC bool httpIsCgiVarBlocked(cchar *name);
 PUBLIC bool httpIsCgiHeaderBlocked(cchar *name);
 
 /**
+    Test if a request parameter must not be exported as a CGI variable under the given name
+    @description The name is the prefixed variable name the child would receive. It is compared upper-cased with '-'
+    folded to '_'. It is blocked when it is a server-defined variable (rx->svars), an HTTP_ header variable,
+    REDIRECT_STATUS or a denied name, so no CgiPrefix choice lets a parameter shadow a server variable.
+    @param stream HttpStream object
+    @param name Variable name as built by the handler from the route prefix and the parameter name
+    @return True if the parameter must not be passed to the child process
+    @ingroup HttpRx
+    @stability Evolving
+ */
+PUBLIC bool httpIsCgiParamBlocked(HttpStream *stream, cchar *name);
+
+/**
     Test if a request parameter name is reserved for server synthesized upload variables
     @description The server defines the upload variables FILE_<n>_FILENAME, FILE_<n>_CLIENT_FILENAME,
     FILE_<n>_CONTENT_TYPE, FILE_<n>_NAME and FILE_<n>_SIZE (see httpCreateCGIParams) and the per-field variables
@@ -7645,12 +7794,27 @@ PUBLIC bool httpIsCgiHeaderBlocked(cchar *name);
     children and applications as trusted upload metadata, so a client must not be able to supply a parameter of
     that name. Query, form, JSON and multipart text parameters with a reserved name are discarded when the request
     is parsed. The name is matched the way a CGI variable name is built, case insensitive with '-' folded to '_'.
+    A name that httpIsValidParamName rejects is also reported as reserved.
     @param name Parameter name to test
     @return True if the name is reserved and a client supplied parameter of that name must be discarded
     @ingroup HttpRx
     @stability Evolving
  */
 PUBLIC bool httpIsReservedParam(cchar *name);
+
+/**
+    Test if a request parameter name can be exported as an environment variable name
+    @description Handlers export request params to CGI and FastCGI children as NAME=value. A name containing '='
+    would split at the first '=' and forge a different variable, so such a name could defeat the httpIsReservedParam
+    check on the exported name. A name containing a control character is rejected as well. Query, form, JSON and
+    multipart text parameters with an invalid name are discarded when the request is parsed, and a multipart part with
+    an invalid name is refused.
+    @param name Parameter name to test
+    @return True if the name contains no '=' and no control characters. A null name is valid.
+    @ingroup HttpRx
+    @stability Evolving
+ */
+PUBLIC bool httpIsValidParamName(cchar *name);
 
 /**
     Test whether accepting one more request parameter would exceed the route's parameter limit
@@ -7701,6 +7865,22 @@ PUBLIC MprOff httpGetContentLength(HttpStream *stream);
     @stability Stable
  */
 PUBLIC cchar *httpGetCookie(HttpStream *stream, cchar *name);
+
+/**
+    Remove a cookie from a request Cookie header value
+    @description Return the Cookie header value with every cookie of the given name removed. This is used to keep a
+        credential cookie, such as the session cookie, from reaching a backend that does not need it. Cookies are
+        split at ";" and the name is everything before the first "=", the same rules as #httpGetCookie, so any cookie
+        that #httpGetCookie would return for the name is removed. Surrounding white space and empty cookies are
+        dropped and the remaining cookies are joined by "; ". Not to be confused with #httpRemoveCookie, which
+        deletes a cookie from the client.
+    @param cookies Cookie header value as received from the client. This is not modified.
+    @param name Name of the cookie to remove. If null or empty, no cookie is removed.
+    @return The filtered Cookie header value. Return null if cookies is null or no cookies remain.
+    @ingroup HttpRx
+    @stability Evolving
+ */
+PUBLIC cchar *httpRemoveRequestCookie(cchar *cookies, cchar *name);
 
 /**
     Get the request cookies
@@ -8098,7 +8278,9 @@ PUBLIC int httpTestParam(HttpStream *stream, cchar *var);
     @description This call trims extra path information after the uri extension. This is used by CGI and PHP.
     The strategy is to heuristically find the script name in the uri. This is assumed to be the original uri
     up to and including first path component containing a "." Any path information after that is regarded as
-    extra path.  WARNING: Extra path is an old, unreliable, CGI specific technique. Do not use directories
+    extra path. If a guarded route with different access control claims the trimmed script path, the request fails
+    with 403 and stream->error is set.
+    WARNING: Extra path is an old, unreliable, CGI specific technique. Do not use directories
     with embedded periods.
     @param stream HttpStream stream object
     @ingroup HttpRx
@@ -8106,9 +8288,37 @@ PUBLIC int httpTestParam(HttpStream *stream, cchar *var);
  */
 PUBLIC void httpTrimExtraPath(HttpStream *stream);
 
+/**
+    Test if a guarded route other than the request's route claims a path
+    @description A handler that serves a shorter path than the one routed, such as a CGI script requested with
+        extra path information, uses this to refuse a resource that another route guards with authentication,
+        Allow/Deny lists or Require secure. Routes are tested in order until the request's own route claims the
+        path. A route enforcing the same access control as the request's route is not considered. Methods and other
+        route conditions are not tested, so the result errs toward guarded.
+    @param stream HttpStream stream object
+    @param path Full request path (route prefix included) of the resource the handler will serve
+    @return True if a guarded route with different access control claims the path before the request's route
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC bool httpIsPathGuardedElsewhere(HttpStream *stream, cchar *path);
+
 /* Internal */
 PUBLIC void httpCloseRx(struct HttpStream *stream);
 PUBLIC HttpRange *httpCreateRange(HttpStream *stream, MprOff start, MprOff end);
+
+/**
+    Resolve the output ranges against the representation length.
+    @description Suffix and open ranges are converted to byte positions, ranges are clamped to the length and an
+        unsatisfiable or overlapping set is answered with a 416 error.
+    @param stream HttpStream object
+    @param length Length of the complete representation
+    @return 1 if the ranges are resolved, 0 if the length is unknown and they cannot be, or a negative error code
+        after a 416 has been raised.
+    @ingroup HttpRange
+    @stability Evolving
+ */
+PUBLIC int httpResolveRanges(HttpStream *stream, MprOff length);
 PUBLIC HttpRx *httpCreateRx(HttpStream *stream);
 PUBLIC void httpDestroyRx(HttpRx *rx);
 PUBLIC bool httpMatchEtag(HttpStream *stream, char *requestedEtag);
@@ -8156,6 +8366,7 @@ PUBLIC void httpProcessWriteEvent(HttpStream *stream);
 #define HTTP_TX_PIPELINE         0x80       /**< Created Tx pipeline */
 #define HTTP_TX_HAS_FILTERS      0x100      /**< Has output filters */
 #define HTTP_TX_HEADERS_PREPARED 0x200      /**< Tx headers have been created */
+#define HTTP_TX_RANGES_SELECTED  0x400      /**< Handler delivers only the bytes of the output ranges */
 
 /**
     Http Tx
@@ -8188,8 +8399,6 @@ typedef struct HttpTx {
     bool putEndPacket : 1;                  /**< Handler has manually put the END package (httpFinalizeOutput to skip)
                                              */
     bool responded : 1;                     /**< The handler has started to respond. Some output has been initiated. */
-    bool startedHeader : 1;                 /**< Already started sending at least one header packet in the output queue
-                                             */
     bool started : 1;                       /**< Handler has been started */
     uint flags : 16;                        /**< Response flags */
 
@@ -8580,6 +8789,17 @@ PUBLIC void httpRedirect(HttpStream *stream, int status, cchar *uri);
 PUBLIC void httpRedirectUri(HttpStream *stream, int status, cchar *uri);
 
 /**
+    Percent-encode the bytes that may not appear in a uri
+    @description Use this on uri text that has already been expanded and may hold request values, before parsing it
+        with #httpCreateUri. Existing escapes are kept.
+    @param uri Uri text to encode
+    @return A new string holding the encoded uri
+    @ingroup HttpTx
+    @stability Evolving
+ */
+PUBLIC char *httpEscapeUriTarget(cchar *uri);
+
+/**
     Remove a header from the transmission
     @description Remove a header if present.
     @param stream HttpStream stream object created via #httpCreateStream
@@ -8698,7 +8918,7 @@ PUBLIC void httpRemoveCookie(HttpStream *stream, cchar *name);
        Typically a handler will call #httpMapFile to perform default request URI to filename mapping and should not need
        to call httpSetFilename unless a file outside the route documents directory is required to be served.
        \n\n
-       This routine will set the HttpTx filename, ext, etag and fileInfo fields.
+       This routine will set the HttpTx filename, ext and fileInfo fields. The ETag is set by the file handler.
        \n\n
         Note: the response header mime type will be set based on the request URI. To override, use #httpSetContentType
     @param stream HttpStream stream object
@@ -8710,6 +8930,22 @@ PUBLIC void httpRemoveCookie(HttpStream *stream, cchar *name);
     @stability Stable
  */
 PUBLIC bool httpSetFilename(HttpStream *stream, cchar *filename, int flags);
+
+/**
+    Check that a route names existing documents by their stored spelling
+    @description A route that guards a document by a non-ASCII literal spelling is bypassed if the file system opens
+        the document for another spelling of that name, such as the other Unicode normalization form. The request
+        spelling is already required to match the stored name, so a route that does not is unreachable by the stored
+        spelling and fails open. Call this once the route pattern and documents directory are final. On a mismatch,
+        the error is reported via #httpParseError. A route with a non-ASCII literal path is tested again for each
+        request that names a non-ASCII document below the same documents directory, so a document deployed after
+        startup under another spelling is refused with 404 rather than served by a less protected route.
+    @param route Route to check
+    @return True if the route is acceptable
+    @ingroup HttpRoute
+    @stability Evolving
+ */
+PUBLIC bool httpCheckRouteDocumentSpelling(HttpRoute *route);
 
 /**
     Test if a path names a sensitive file
@@ -9312,6 +9548,7 @@ PUBLIC void httpStopHost(HttpHost *host);
     @see httpGetWebSocketCloseReason httpGetWebSocketData httpGetWebSocketMessageLength httpGetWebSocketProtocol
         httpGetWebSocketState httpGetWriteQueueCount httpIsLastPacket httpSend httpSendBlock httpSendClose
         httpSetWebSocketPreserveFrames httpSetWebSocketData httpSetWebSocketProtocols httpWebSocketOrderlyClosed
+        httpWebSocketOriginPermitted
     @stability Internal
  */
 typedef struct HttpWebSocket {
@@ -9571,6 +9808,19 @@ PUBLIC int httpUpgradeWebSocket(HttpStream *stream);
     @stability Stable
  */
 PUBLIC bool httpWebSocketOrderlyClosed(HttpStream *stream);
+
+/**
+    Test if the request Origin may open a WebSocket on a route
+    @description An absent Origin (non-browser client) or the request's own origin is permitted. When the route
+        defines WebSocketsOrigin, only the listed origins, or any origin for "*", are permitted.
+        Server code that upgrades a request to a WebSocket without the webSocketFilter, such as a proxy, must call this.
+    @param stream HttpStream stream object
+    @param route Route that is serving the upgrade
+    @return True if the upgrade is permitted
+    @ingroup HttpWebSocket
+    @stability Evolving
+ */
+PUBLIC bool httpWebSocketOriginPermitted(HttpStream *stream, HttpRoute *route);
 
 /************************************ Dir  *****************************************/
 /**

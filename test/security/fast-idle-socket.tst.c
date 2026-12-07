@@ -59,6 +59,7 @@ static void exitedPeer(void)
 {
     FastApp   *app;
     MprSocket *sp, *got;
+    bool      retry;
     int       peer;
 
     app = createApp();
@@ -68,7 +69,7 @@ static void exitedPeer(void)
     close(peer);
     mprSleep(20);
 
-    got = getFastSocket(app);
+    got = getFastSocket(app, &retry);
     tnull(got, "connection closed by the app is not reused");
     ttrue(sp->flags & MPR_SOCKET_CLOSED, "dead pooled connection is closed");
     mprRemoveRoot(app);
@@ -78,6 +79,7 @@ static void livePeer(void)
 {
     FastApp   *app;
     MprSocket *sp, *got;
+    bool      retry;
     int       peer;
 
     app = createApp();
@@ -85,7 +87,7 @@ static void livePeer(void)
     ttrue(peer >= 0, "accept pooled connection");
     mprPushItem(app->sockets, sp);
 
-    got = getFastSocket(app);
+    got = getFastSocket(app, &retry);
     teqp(got, sp, "live idle connection is reused");
     mprCloseSocket(sp, 0);
     close(peer);

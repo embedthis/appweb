@@ -15,7 +15,7 @@
     Each endpoint requires a client certificate and differs only in which revocation list it serves.
  */
 
-import {tget, tskip, ttrue} from '@embedthis/testme'
+import {teq, tget, tskip} from '@embedthis/testme'
 import {Cmd, Config, Path} from '@embedthis/ejscript'
 
 /*
@@ -48,6 +48,13 @@ function asInt(port: string): Promise<string> {
     return probe(port, 'client-int', 'int')
 }
 
+/*
+    Compare a probe result so a failure reports the result the server actually gave
+ */
+function check(actual: string, expected: string) {
+    teq(actual, expected)
+}
+
 let none = tget('TM_CRLNONE') || '8443'
 
 if (Config.OS == 'windows') {
@@ -69,46 +76,46 @@ if (Config.OS == 'windows') {
         No revocation list. Both clients are valid and must be served, which fixes the baseline the
         remaining cases are measured against.
      */
-    ttrue(await asRoot(none) == 'ACCEPT')
-    ttrue(await asInt(none) == 'ACCEPT')
+    check(await asRoot(none), 'ACCEPT')
+    check(await asInt(none), 'ACCEPT')
 
     /*
         A revocation list with nothing on it. Enabling the check must not reject valid certificates,
         and checking the whole chain must not reject a chain whose authorities are all in good standing.
      */
     let empty = tget('TM_CRLEMPTY') || '8444'
-    ttrue(await asRoot(empty) == 'ACCEPT')
-    ttrue(await asInt(empty) == 'ACCEPT')
+    check(await asRoot(empty), 'ACCEPT')
+    check(await asInt(empty), 'ACCEPT')
 
     /*
         client-root revoked. This is the case that regressed: the list was loaded and ignored, so the
         revoked certificate was served. The other client is unaffected.
      */
     let leaf = tget('TM_CRLLEAF') || '8445'
-    ttrue(await asRoot(leaf) == 'REJECT[certificate revoked]')
-    ttrue(await asInt(leaf) == 'ACCEPT')
+    check(await asRoot(leaf), 'REJECT[certificate revoked]')
+    check(await asInt(leaf), 'ACCEPT')
 
     /*
         The intermediate authority revoked. Neither client certificate is itself on the list, so only a
         check that walks the chain rejects the one issued under that authority.
      */
     let chain = tget('TM_CRLCHAIN') || '8446'
-    ttrue(await asRoot(chain) == 'ACCEPT')
-    ttrue(await asInt(chain) == 'REJECT[certificate revoked]')
+    check(await asRoot(chain), 'ACCEPT')
+    check(await asInt(chain), 'REJECT[certificate revoked]')
 
     /*
         An expired revocation list. Revocation status is unknown, so both clients are refused rather
         than admitted unchecked.
      */
     let expired = tget('TM_CRLEXPIRED') || '8447'
-    ttrue(await asRoot(expired) == 'REJECT[certificate expired]')
-    ttrue(await asInt(expired) == 'REJECT[certificate expired]')
+    check(await asRoot(expired), 'REJECT[certificate expired]')
+    check(await asInt(expired), 'REJECT[certificate expired]')
 
     /*
         The same list as the chain case, with SSLCARevocationCheck set to leaf. The client issued under
         the revoked authority is now admitted -- what the opt-out costs, pinned so it stays deliberate.
      */
     let leafOnly = tget('TM_CRLLEAFONLY') || '8448'
-    ttrue(await asRoot(leafOnly) == 'ACCEPT')
-    ttrue(await asInt(leafOnly) == 'ACCEPT')
+    check(await asRoot(leafOnly), 'ACCEPT')
+    check(await asInt(leafOnly), 'ACCEPT')
 }

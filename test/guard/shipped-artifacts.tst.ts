@@ -46,3 +46,14 @@ for (let name of ['appweb.conf', 'sample.conf']) {
     }
     ttrue(secure)
 }
+
+//  No shipped configuration stages uploads in a shared directory such as /tmp
+for (let name of readdirSync(SERVER).filter(f => f.endsWith('.conf'))) {
+    readFileSync(resolve(SERVER, name), 'utf8').split('\n').forEach((line, index) => {
+        let shared = /^\s*#?\s*UploadDir\s+["']?\/(tmp|var\/tmp)\b/i.test(line)
+        if (shared) {
+            console.log(`src/server/${name}:${index + 1} stages uploads in a shared directory: ${line.trim()}`)
+        }
+        ttrue(!shared)
+    })
+}

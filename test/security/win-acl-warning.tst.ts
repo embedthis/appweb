@@ -15,6 +15,7 @@ if (process.platform != 'win32') {
 
 const PORT = 4510
 const USERS = '*S-1-5-32-545'
+const INTERACTIVE = '*S-1-5-4'
 
 function icacls(...args: string[]) {
     let proc = Bun.spawnSync(['icacls', ...args], {stdout: 'pipe', stderr: 'pipe'})
@@ -41,6 +42,13 @@ async function startupLog(dir: string, conf: string): Promise<string> {
     return output
 }
 
+//  A CGI documents directory is resolved to its real path, so match it by its last component
+function warnsCgiDir(output: string): boolean {
+    let normal = (text: string) => text.replace(/\\/g, '/').toLowerCase()
+    return output.split(/\r?\n/).some(line => line.includes('Security risk') &&
+        normal(line).includes('/cgi-bin is writable by non-administrators'))
+}
+
 //  MPR may log either separator, so compare paths in one form
 function warns(output: string, path: string): boolean {
     let normal = (text: string) => text.replace(/\\/g, '/').toLowerCase()
@@ -51,8 +59,18 @@ function warns(output: string, path: string): boolean {
 let top = mkdtempSync(join(tmpdir(), 'acl-'))
 let dir = join(top, 'server')
 mkdirSync(join(dir, 'web'), {recursive: true})
+mkdirSync(join(dir, 'cgi-bin'), {recursive: true})
 let conf = join(dir, 'appweb.conf')
-writeFileSync(conf, `Listen 127.0.0.1:${PORT}\nDocuments web\nAddHandler fileHandler\n`)
+writeFileSync(conf, [
+    `Listen 127.0.0.1:${PORT}`,
+    `Documents web`,
+    `AddHandler fileHandler`,
+    `<Route ^/cgi-bin/>`,
+    `    Documents cgi-bin`,
+    `    SetHandler cgiHandler`,
+    `</Route>`,
+    ``,
+].join('\n'))
 
 try {
     //  Only administrators, SYSTEM and this account may change the scratch tree
@@ -76,6 +94,21 @@ try {
     output = await startupLog(dir, conf)
     ttrue(warns(output, dir), `a home that Users can delete files from was not named: ${output}`)
     icacls(dir, '/remove:g', USERS)
+
+    //  The documents directory of a CGI route runs programs as the service
+    let cgi = join(dir, 'cgi-bin')
+    output = await startupLog(dir, conf)
+    ttrue(!warnsCgiDir(output), `a protected CGI directory was named: ${output}`)
+    icacls(cgi, '/grant', `${USERS}:(OI)(CI)(M)`)
+    output = await startupLog(dir, conf)
+    ttrue(warnsCgiDir(output), `a CGI directory that Users can modify was not named: ${output}`)
+    icacls(cgi, '/remove:g', USERS)
+
+    //  Interactive logon sessions are not administrators either
+    icacls(cgi, '/grant', `${INTERACTIVE}:(OI)(CI)(M)`)
+    output = await startupLog(dir, conf)
+    ttrue(warnsCgiDir(output), `a CGI directory that interactive users can modify was not named: ${output}`)
+    icacls(cgi, '/remove:g', INTERACTIVE)
 } finally {
     rmSync(top, {recursive: true, force: true})
 }

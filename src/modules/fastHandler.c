@@ -12,11 +12,9 @@
         FastConnect 127.0.0.1:9991 launch="/usr/local/bin/php-cgi" min=1 max=2 count=500 timeout=5mins multiplex=1
     </Route>
 
-    The interpreter can also come from "Action application/x-php /usr/local/bin/php-cgi", which
-    buildFastArgs falls back to when there is no launch=. Prefer launch=: routes share one mime table
-    by reference, so an Action is server-wide wherever it is written and would decide how every other
-    route runs PHP as well. An interpreter is started with no arguments: the request that launches it
-    contributes nothing to its command line, and each script reaches it as SCRIPT_FILENAME.
+    The interpreter can also come from "Action application/x-php /usr/local/bin/php-cgi" when there is no launch=.
+    Prefer launch=: an Action is server-wide. An interpreter is started with no arguments and each script reaches it
+    as SCRIPT_FILENAME.
 
     Copyright (c) All Rights Reserved. See copyright notice at the bottom of the file.
  */
@@ -52,6 +50,7 @@
     Pseudo types
  */
  #define FAST_COMMS_ERROR      12           //  Communications error
+ #define FAST_APP_CLOSED       13           //  App closed the connection before ending the request
 
 static cchar *fastTypes[FAST_MAX + 1] = {
     "invalid", "begin", "abort", "end", "params", "stdin", "stdout", "stderr",
@@ -80,6 +79,7 @@ static cchar *fastTypes[FAST_MAX + 1] = {
 #define FAST_KEEP_CONN        1             //  Flag to app to keep connection open
 
 #define FAST_Q_SIZE           ((FAST_PACKET_SIZE + 65535 + 8) * 2)
+#define FAST_MAX_WAITERS      256           //  Requests that may wait for an app per route, more get a 503
 
 #define FAST_REQUEST_COMPLETE 0             //  End Request response status for request complete
 #define FAST_CANT_MPX_CONN    1             //  Request rejected, FastCGI app cannot multiplex requests
@@ -96,6 +96,14 @@ static cchar *fastTypes[FAST_MAX + 1] = {
 
 #ifndef FAST_APP_TIMEOUT
 #define FAST_APP_TIMEOUT      (300 * TPS)   //  Default inactivity time to preserve idle app
+#endif
+
+#ifndef FAST_STOP_GRACE
+#define FAST_STOP_GRACE       (2 * TPS)     //  Time an app has to exit after SIGTERM before it is sent SIGKILL
+#endif
+
+#ifndef FAST_STOP_TIMEOUT
+#define FAST_STOP_TIMEOUT     (10 * TPS)    //  Time at shutdown to wait for SIGKILL to take effect
 #endif
 
 #ifndef FAST_WATCHDOG_TIMEOUT
@@ -118,8 +126,9 @@ typedef struct Fast {
     MprTicks waitTimeout;                   //  Time a request waits for an app to become available
     MprList *apps;                          //  List of active apps
     MprList *idleApps;                      //  Idle apps
+    MprList *stopping;                      //  Apps sent SIGTERM and not yet reaped
     MprMutex *mutex;                        //  Multithread sync
-    MprCond *cond;                          //  Condition to wait for available app
+    MprList *waiters;                       //  Requests waiting for an app, oldest first
     MprEvent *timer;                        //  Timer to check for idle apps
     cchar *ip;                              //  Listening IP address
     int port;                               //  Listening port
@@ -135,6 +144,7 @@ typedef struct FastApp {
     MprSignal *signal;                      // Mpr signal handler for child death
     bool destroy;                           // Must destroy app
     bool destroyed;                         // App has been destroyed
+    bool terminated;                        // App has been sent SIGTERM
     int inUse;                              // In use counter
     int pid;                                // Process ID of the FastCGI app
     uint64 nextID;                          // Next request ID for this app
@@ -146,6 +156,15 @@ typedef struct FastApp {
     bool noexec;                            // The launch program could not be executed
     MprTicks lastActivity;                  // Last I/O activity
 } FastApp;
+
+// Request states. A waiting request holds no worker thread: it is parked on Fast.waiters until an app frees.
+#define FAST_REQ_NEW          0
+#define FAST_REQ_WAITING      1             //  On Fast.waiters, no app
+#define FAST_REQ_WAKING       2             //  Taken off Fast.waiters, a wake event will retry the acquire
+#define FAST_REQ_CONNECTING   3             //  Has an app, no socket yet
+#define FAST_REQ_ACTIVE       4             //  Connected and registered with the app
+#define FAST_REQ_FAILED       5
+#define FAST_REQ_CLOSED       6
 
 /*
     Per FastCGI request instance. This is separate from the FastApp properties because the
@@ -165,6 +184,18 @@ typedef struct FastRequest {
     bool ended;
     bool parsedHeaders;                     // Parsed the FastCGI app header response
     bool retried;                           // Sent again after its first app exited without answering
+    bool hold;                              // Body of undeclared length is held until received
+    bool deferred;                          // Open returned before the app connection was ready
+    bool reconnected;                       // Tried another app after the first exited before connecting
+    bool earlySuspended;                    // Read queue suspended while early packets are held
+    int state;
+    int backoff;                            // Delay in msec before the next connect attempt to a starting app
+    MprTicks connectDeadline;               // When to stop trying to connect to a starting app
+    MprEvent *timer;                        // Deadline for the wait for an app
+    MprEvent *event;                        // Pending wake or connect retry event
+    MprList *early;                         // Client body packets received before the app connection was ready
+    MprOff earlyBytes;
+    HttpQueue *readq;                       // Incoming queue that received early packets
     HttpPacket *headers;                    // Response output held until its header block is complete
     bool writeBlocked;                      // Socket is full of write data
     int eventMask;                          // Socket eventMask
@@ -172,6 +203,7 @@ typedef struct FastRequest {
     MprOff declaredLength;                  // Content-Length declared by the app, or negative if none
     MprOff bodyBytes;                       // Body bytes forwarded from the app to the client
     MprList *heldBody;                      // Body of undeclared length held until received, so PARAMS can follow
+    MprOff heldBytes;                       // Bytes in heldBody
     MprIOVec iovec[ME_MAX_IOVEC];           // Write vector to the app, apart from the client connection's vector
     int ioIndex;                            // Next index into iovec
     MprOff ioCount;                         // Bytes in iovec
@@ -190,15 +222,24 @@ static void adjustFastVec(FastRequest *req, ssize written);
 static void checkFastLength(FastRequest *req);
 static Fast *allocFast(void);
 static void fastTerminator(int state, int exitStrategy, int status);
-static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket *socket);
+static FastRequest *allocFastRequest(Fast *fast, HttpStream *stream);
+static FastApp *acquireFastApp(Fast *fast, HttpStream *stream);
+static void attachFastRequest(FastRequest *req, MprSocket *socket);
 static FastApp *allocFastApp(Fast *fast, HttpStream *stream);
 static void closeAppSockets(FastApp *app);
 static cchar *buildFastArgs(FastApp *app, HttpStream *stream, int *argcp, cchar ***argvp);
 static MprOff buildFastVec(HttpQueue *q);
 static void fastCloseRequest(HttpQueue *q);
-static FastRequest *connectFastRequest(HttpQueue *q, Fast *fast);
+static int connectFastRequest(FastRequest *req);
+static FastRequest *createFastRequest(Fast *fast, HttpStream *stream, HttpQueue *q);
+static void fastConnectRetry(FastRequest *req, MprEvent *event);
+static void fastWaitTimeout(FastRequest *req, MprEvent *event);
+static void fastWakeRequest(FastRequest *req, MprEvent *event);
+static bool parkFastRequest(FastRequest *req);
+static void startFastRequest(FastRequest *req);
+static void wakeFastWaiter(Fast *fast);
 static void fastMaintenance(Fast *fast);
-static MprSocket *getFastSocket(FastApp *app);
+static MprSocket *getFastSocket(FastApp *app, bool *retry);
 static void copyFastInner(HttpPacket *packet, cchar *key, cchar *value, cchar *prefix);
 static void copyFastParams(HttpPacket *packet, MprJson *params, cchar *prefix);
 static void copyFastVars(HttpPacket *packet, MprHash *vars, cchar *prefix);
@@ -212,18 +253,20 @@ static void fastConnectorIncomingService(HttpQueue *q);
 static void fastConnectorOutgoingService(HttpQueue *q);
 static void fastHandlerReapResponse(FastRequest *req);
 static void fastHandlerCommsResponse(FastRequest *req);
+static void fastHandlerClosedResponse(FastRequest *req);
 static void fastHandlerLost(FastRequest *req, int type);
 static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet);
 static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet);
 static void freeFastPackets(HttpQueue *q, ssize bytes);
 static Fast *getFast(HttpRoute *route);
-static FastApp *getFastApp(Fast *fast, HttpStream *stream);
 static void releaseFastApp(Fast *fast, FastApp *app);
 static int getListenPort(MprSocket *socket);
 static void fastOutgoingService(HttpQueue *q);
 static void idleSocketIO(MprSocket *sp, MprEvent *event);
 static bool isIdleSocketAlive(MprSocket *sp);
 static void killFastApp(FastApp *app);
+static void killStuckFastApp(FastApp *app, MprEvent *event);
+static void waitForFastApps(Fast *fast);
 static void manageFast(Fast *fast, int flags);
 static void manageFastApp(FastApp *app, int flags);
 static void manageFastRequest(FastRequest *fastConnector, int flags);
@@ -314,6 +357,46 @@ static void fastTerminator(int state, int exitStrategy, int status)
             killFastApp(app);
         }
         unlock(fast);
+        waitForFastApps(fast);
+    }
+}
+
+
+/*
+    Wait for apps sent SIGTERM to be reaped, sending SIGKILL to those that ignore it. Reap directly as
+    SIGCHLD may not run.
+ */
+static void waitForFastApps(Fast *fast)
+{
+    FastApp  *app;
+    MprTicks mark;
+    int      i, killed;
+
+    mark = mprGetTicks();
+    killed = 0;
+    for (;;) {
+        lock(fast);
+        for (i = mprGetListLength(fast->stopping) - 1; i >= 0; i--) {
+            if ((app = mprGetItem(fast->stopping, i)) != 0) {
+                reapSignalHandler(app, app->signal);
+            }
+        }
+        if (mprGetListLength(fast->stopping) == 0) {
+            unlock(fast);
+            break;
+        }
+        if (!killed && mprGetElapsedTicks(mark) >= FAST_STOP_GRACE) {
+            for (ITERATE_ITEMS(fast->stopping, app, i)) {
+                killStuckFastApp(app, NULL);
+            }
+            killed = 1;
+        }
+        unlock(fast);
+        if (mprGetElapsedTicks(mark) >= FAST_STOP_GRACE + FAST_STOP_TIMEOUT) {
+            mprLog("fast error", 0, "Cannot stop FastCGI apps");
+            break;
+        }
+        mprSleep(1);
     }
 }
 
@@ -324,6 +407,8 @@ static void fastTerminator(int state, int exitStrategy, int status)
 static int fastOpenRequest(HttpQueue *q)
 {
     HttpStream  *stream;
+    HttpRx      *rx;
+    HttpLimits  *limits;
     Fast        *fast;
     FastRequest *req;
     bool        hold;
@@ -332,95 +417,285 @@ static int fastOpenRequest(HttpQueue *q)
 
     httpTrimExtraPath(stream);
     httpMapFile(stream);
+    // A refused or unmapped document must not reach the app
+    if (stream->error || stream->tx->filename == 0) {
+        return MPR_ERR_CANT_OPEN;
+    }
 
     /*
-        Receive undeclared-length bodies fully before creating PARAMS so CONTENT_LENGTH has the decoded size.
+        Buffer unknown lengths and rewritten uploads so PARAMS describes the forwarded body, and small uploads so slow
+        clients do not occupy an app.
      */
-    hold = stream->rx->length < 0 && !stream->rx->eof;
+    rx = stream->rx;
+    limits = stream->limits;
+    hold = !rx->eof && (rx->length < 0 || rx->upload ||
+        (limits->rxFormSize != HTTP_UNLIMITED && rx->length <= limits->rxFormSize));
     if (!hold) {
         httpCreateCGIParams(stream);
     }
 
-    /*
-        Get a Fast instance for this route. First time, this will allocate a new Fast instance. Second and
-        subsequent times, will reuse the existing instance.
-     */
-    fast = getFast(stream->rx->route);
-
-    if ((req = connectFastRequest(q, fast)) == 0) {
-        return MPR_ERR_CANT_CONNECT;
-    }
-    prepFastRequestStart(q);
+    // Get or create the Fast instance for this route
+    fast = getFast(rx->route);
+    req = createFastRequest(fast, stream, q);
+    req->hold = hold;
     if (hold) {
-        req->heldBody = mprCreateList(0, 0);
-    } else {
-        prepFastRequestParams(q);
+        return 0;
     }
-    httpServiceQueue(req->connWriteq);
-    enableFastConnector(req);
-    return 0;
+    return connectFastRequest(req);
 }
 
 
 /*
     Acquire an app and dedicated socket, launching or waiting within limits, and register a request on it. The exit
-    check and registration share the lock with the reap handler, so a later exit always notifies the request. An app
-    that exited first is retired and another tried once. Failures release the app because the pipeline closes only
-    successful opens.
+    check and registration share the lock with the reap handler, so a later exit notifies the request. An app that
+    exited first is retired and another tried once. Failures release the app.
  */
-static FastRequest *connectFastRequest(HttpQueue *q, Fast *fast)
+static int connectFastRequest(FastRequest *req)
 {
-    HttpStream  *stream;
-    MprSocket   *socket;
-    FastApp     *app;
-    FastRequest *req;
-    bool        exited, noexec;
-    int         retry;
+    Fast       *fast;
+    FastApp    *app;
+    HttpStream *stream;
+    MprSocket  *socket;
+    bool       exited, noexec, retry;
+    int        close;
 
-    stream = q->stream;
-    for (retry = 0; ; retry++) {
-        if ((app = getFastApp(fast, stream)) == 0) {
-            httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot allocate FastCGI app for route %s",
-                      stream->rx->route->pattern);
-            return 0;
+    fast = req->fast;
+    stream = req->stream;
+    for (;;) {
+        lock(fast);
+        if (req->state == FAST_REQ_CLOSED || stream->error) {
+            if (req->state == FAST_REQ_WAKING) {
+                wakeFastWaiter(fast);
+            }
+            if (req->state != FAST_REQ_CLOSED) {
+                req->state = FAST_REQ_FAILED;
+            }
+            unlock(fast);
+            return MPR_ERR_CANT_CONNECT;
         }
-        socket = getFastSocket(app);
+        if (!req->app) {
+            if ((app = acquireFastApp(fast, stream)) == 0) {
+                if (!stream->error && parkFastRequest(req)) {
+                    unlock(fast);
+                    return 0;
+                }
+                req->state = FAST_REQ_FAILED;
+                unlock(fast);
+                if (!stream->error) {
+                    httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Too many requests waiting for a FastCGI app");
+                }
+                return MPR_ERR_CANT_CONNECT;
+            }
+            req->app = app;
+            req->state = FAST_REQ_CONNECTING;
+            req->backoff = 1;
+            req->connectDeadline = mprGetTicks() + FAST_CONNECT_TIMEOUT;
+            mprRemoveEvent(req->timer);
+            req->timer = 0;
+        }
+        app = req->app;
+        unlock(fast);
+
+        socket = getFastSocket(app, &retry);
+
         lock(fast);
         noexec = app->noexec;
         exited = app->destroyed || app->exitStatus >= 0;
         if (socket && !exited) {
-            req = allocFastRequest(app, stream, socket);
-            req->handlerq = q;
-            mprAddItem(app->requests, req);
-            q->queueData = q->pair->queueData = req;
+            attachFastRequest(req, socket);
             unlock(fast);
-            return req;
+            startFastRequest(req);
+            return 0;
+        }
+        if (!socket && retry && !exited && mprGetTicks() < req->connectDeadline) {
+            // A launched app is still starting: retry from a timer rather than sleeping on this worker
+            req->deferred = 1;
+            req->event = mprCreateEvent(stream->dispatcher, "fast-connect", req->backoff, fastConnectRetry, req, 0);
+            req->backoff = min(req->backoff * 2, 2000);
+            unlock(fast);
+            return 0;
         }
         if (exited) {
             app->destroy = 1;
         }
         mprCloseSocket(socket, 1);
         releaseFastApp(fast, app);
-        unlock(fast);
-
-        if (retry || noexec || !exited) {
+        req->app = 0;
+        if (req->reconnected || noexec || !exited) {
+            req->state = FAST_REQ_FAILED;
+            unlock(fast);
+            // A deferred request has unread input that nothing else will consume, so close the connection
+            close = req->deferred ? HTTP_CLOSE : 0;
             if (noexec) {
-                httpError(stream, HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
+                httpError(stream, close | HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
             } else if (exited) {
-                httpError(stream, HTTP_CODE_BAD_GATEWAY, "FastCGI app exited before serving the request");
+                httpError(stream, close | HTTP_CODE_BAD_GATEWAY, "FastCGI app exited before serving the request");
             } else {
-                httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot connect to fast app: %d", errno);
+                mprLog("fast error", 0, "Cannot connect to FastCGI at %s port %d", app->ip, app->port);
+                httpError(stream, close | HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot connect to fast app: %d", errno);
             }
-            return 0;
+            return MPR_ERR_CANT_CONNECT;
+        }
+        req->reconnected = 1;
+        unlock(fast);
+    }
+}
+
+
+// Register the request with its app once the socket is connected. Called with lock(fast).
+static void attachFastRequest(FastRequest *req, MprSocket *socket)
+{
+    FastApp *app;
+
+    app = req->app;
+    req->socket = socket;
+    if (app->nextID >= MAXINT64) {
+        app->nextID = 1;
+    }
+    req->id = app->nextID++ % FAST_MAX_ID;
+    if (req->id == 0) {
+        req->id = app->nextID++ % FAST_MAX_ID;
+    }
+    assert(req->id);
+    req->state = FAST_REQ_ACTIVE;
+    mprAddItem(app->requests, req);
+}
+
+
+// Send the request to the app, then feed it the body that arrived while the request waited.
+static void startFastRequest(FastRequest *req)
+{
+    HttpQueue  *q;
+    HttpPacket *packet;
+    MprList    *early;
+    int        next;
+
+    q = req->handlerq;
+    prepFastRequestStart(q);
+    if (req->retried) {
+        prepFastRequestParams(q);
+        putFastRecords(q, FAST_STDIN, 0);
+    } else if (req->hold) {
+        req->heldBody = mprCreateList(0, 0);
+    } else {
+        prepFastRequestParams(q);
+    }
+    httpServiceQueue(req->connWriteq);
+    enableFastConnector(req);
+
+    if ((early = req->early) != 0) {
+        req->early = 0;
+        if (req->earlySuspended) {
+            req->earlySuspended = 0;
+            httpResumeQueue(req->readq, 0);
+        }
+        for (ITERATE_ITEMS(early, packet, next)) {
+            fastIncomingRequestPacket(req->readq, packet);
         }
     }
 }
 
 
+// Caller holds lock(fast). A woken request that loses its slot returns to the front with its original deadline.
+static bool parkFastRequest(FastRequest *req)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    req->deferred = 1;
+    if (req->state == FAST_REQ_WAKING) {
+        mprInsertItemAtPos(fast->waiters, 0, req);
+    } else {
+        if (mprGetListLength(fast->waiters) >= FAST_MAX_WAITERS) {
+            return 0;
+        }
+        mprAddItem(fast->waiters, req);
+        req->timer = mprCreateEvent(req->stream->dispatcher, "fast-wait", fast->waitTimeout, fastWaitTimeout, req, 0);
+    }
+    req->state = FAST_REQ_WAITING;
+    return 1;
+}
+
+
+// Caller holds lock(fast). Wake the oldest waiter on its own dispatcher so a launch uses its request data.
+static void wakeFastWaiter(Fast *fast)
+{
+    FastRequest *req;
+
+    if ((req = mprGetFirstItem(fast->waiters)) != 0) {
+        mprRemoveItemAtPos(fast->waiters, 0);
+        req->state = FAST_REQ_WAKING;
+        req->event = mprCreateEvent(req->stream->dispatcher, "fast-wake", 0, fastWakeRequest, req, 0);
+    }
+}
+
+
+static void fastWakeRequest(FastRequest *req, MprEvent *event)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    lock(fast);
+    if (req->state != FAST_REQ_WAKING) {
+        unlock(fast);
+        return;
+    }
+    req->event = 0;
+    unlock(fast);
+    connectFastRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void fastConnectRetry(FastRequest *req, MprEvent *event)
+{
+    Fast *fast;
+
+    fast = req->fast;
+    lock(fast);
+    if (req->state != FAST_REQ_CONNECTING) {
+        unlock(fast);
+        return;
+    }
+    req->event = 0;
+    unlock(fast);
+    connectFastRequest(req);
+    httpServiceNetQueues(req->stream->net, 0);
+}
+
+
+static void fastWaitTimeout(FastRequest *req, MprEvent *event)
+{
+    Fast       *fast;
+    HttpStream *stream;
+
+    fast = req->fast;
+    stream = req->stream;
+    lock(fast);
+    if (req->state != FAST_REQ_WAITING && req->state != FAST_REQ_WAKING) {
+        unlock(fast);
+        return;
+    }
+    mprRemoveItem(fast->waiters, req);
+    mprRemoveEvent(req->event);
+    if (req->state == FAST_REQ_WAKING) {
+        //  Pass the free app on to the next request
+        wakeFastWaiter(fast);
+    }
+    req->event = 0;
+    req->timer = 0;
+    req->state = FAST_REQ_FAILED;
+    unlock(fast);
+    mprLog("fast", 0, "Cannot acquire available fastCGI app for %s, running %d", stream->rx->route->pattern,
+           mprGetListLength(fast->apps));
+    httpError(stream, HTTP_CLOSE | HTTP_CODE_SERVICE_UNAVAILABLE, "Timed out waiting for a FastCGI app for route %s",
+              stream->rx->route->pattern);
+    httpServiceNetQueues(stream->net, 0);
+}
+
 /*
-    Send a request again on a new app when its app exited or dropped the connection without answering, as an app
-    does when it exits after its last request (php-cgi at PHP_FCGI_MAX_REQUESTS) while this request was queued on
-    it. Only once, and only for a safe method with no body: the app may have acted on a request it did not answer.
+    Send a request again on a new app when its app exited or dropped the connection without answering (php-cgi at
+    PHP_FCGI_MAX_REQUESTS). Only once, and only for a safe method with no body: the app may have acted on the request.
  */
 static bool retryFastRequest(FastRequest *req)
 {
@@ -449,17 +724,11 @@ static bool retryFastRequest(FastRequest *req)
     app->destroy = 1;
     releaseFastApp(fast, app);
     unlock(fast);
-    q->queueData = q->pair->queueData = 0;
 
-    if ((req = connectFastRequest(q, fast)) == 0) {
-        return 1;
-    }
+    // The new request reports its own failure
+    req = createFastRequest(fast, stream, q);
     req->retried = 1;
-    prepFastRequestStart(q);
-    prepFastRequestParams(q);
-    putFastRecords(q, FAST_STDIN, 0);
-    httpServiceQueue(req->connWriteq);
-    enableFastConnector(req);
+    connectFastRequest(req);
     return 1;
 }
 
@@ -475,13 +744,25 @@ static void fastCloseRequest(HttpQueue *q)
     FastApp     *app;
 
     if ((req = q->queueData) == 0) {
-        //  A retry that could not reconnect has already released the app
         return;
     }
     fast = req->fast;
     app = req->app;
 
     lock(fast);
+    if (req->state == FAST_REQ_WAITING) {
+        mprRemoveItem(fast->waiters, req);
+    } else if (req->state == FAST_REQ_WAKING) {
+        wakeFastWaiter(fast);
+    }
+    req->state = FAST_REQ_CLOSED;
+    mprRemoveEvent(req->timer);
+    mprRemoveEvent(req->event);
+    req->timer = req->event = 0;
+    if (!app) {
+        unlock(fast);
+        return;
+    }
 
     if (req->socket) {
         // Reuse sockets only after request completion to prevent replies reaching another request.
@@ -494,6 +775,8 @@ static void fastCloseRequest(HttpQueue *q)
                 mprAddSocketHandler(req->socket, MPR_READABLE, NULL, idleSocketIO, req->socket, 0);
             }
         }
+        // The request may still be inside its own service routines, which must not reach a pooled socket
+        req->socket = 0;
     }
     mprRemoveItem(app->requests, req);
     releaseFastApp(fast, app);
@@ -501,9 +784,7 @@ static void fastCloseRequest(HttpQueue *q)
 }
 
 
-/*
-    Called with lock(fast). On the last release, retire dead apps or return reusable apps to the idle list.
- */
+// Called with lock(fast). On the last release, retire dead apps or return reusable apps to the idle list.
 static void releaseFastApp(Fast *fast, FastApp *app)
 {
     cchar *msg;
@@ -532,8 +813,8 @@ static void releaseFastApp(Fast *fast, FastApp *app)
                 "msg:%s, pid:%d, idle:%d, active:%d, destroy:%d, nextId:%lld",
                 msg, app->pid, mprGetListLength(fast->idleApps), mprGetListLength(fast->apps),
                 app->destroy, app->nextID);
-        mprSignalCond(fast->cond);
     }
+    wakeFastWaiter(fast);
 }
 
 
@@ -545,8 +826,9 @@ static Fast *allocFast(void)
     fast->magic = FAST_MAGIC;
     fast->apps = mprCreateList(0, 0);
     fast->idleApps = mprCreateList(0, 0);
+    fast->stopping = mprCreateList(0, 0);
     fast->mutex = mprCreateLock();
-    fast->cond = mprCreateCond();
+    fast->waiters = mprCreateList(0, 0);
     fast->multiplex = FAST_MAX_MULTIPLEX;
     fast->maxRequests = FAST_MAX_REQUESTS;
     fast->minApps = FAST_MIN_APPS;
@@ -566,13 +848,14 @@ static Fast *allocFast(void)
 static void manageFast(Fast *fast, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
-        mprMark(fast->cond);
+        mprMark(fast->waiters);
         mprMark(fast->endpoint);
         mprMark(fast->idleApps);
         mprMark(fast->ip);
         mprMark(fast->launch);
         mprMark(fast->mutex);
         mprMark(fast->apps);
+        mprMark(fast->stopping);
         mprMark(fast->timer);
     }
 }
@@ -634,7 +917,7 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
     HttpStream  *stream;
     FastRequest *req;
     HttpPacket  *held;
-    int         next;
+    int         next, type;
 
     assert(q);
     assert(packet);
@@ -643,17 +926,73 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
     if ((req = q->queueData) == 0) {
         return;
     }
+    if (req->state != FAST_REQ_ACTIVE) {
+        // startFastRequest forwards queued packets once the app connects
+        if (req->state == FAST_REQ_FAILED || req->state == FAST_REQ_CLOSED) {
+            return;
+        }
+        if (!req->early) {
+            req->early = mprCreateList(0, 0);
+        }
+        req->readq = q;
+        req->earlyBytes += httpGetPacketLength(packet);
+        if (req->hold && req->state == FAST_REQ_NEW) {
+            // The held body has no flow control. Apply the form limit until the entire body arrives
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->earlyBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                mprClearList(req->early);
+                return;
+            }
+            mprAddItem(req->early, packet);
+            if (packet->flags & HTTP_PACKET_END) {
+                if (stream->error || connectFastRequest(req) < 0) {
+                    mprClearList(req->early);
+                    httpFinalizeInput(stream);
+                }
+            }
+            return;
+        }
+        mprAddItem(req->early, packet);
+        if (req->earlyBytes >= FAST_Q_SIZE && !req->earlySuspended) {
+            req->earlySuspended = 1;
+            httpSuspendQueue(q);
+        }
+        return;
+    }
+    type = FAST_STDIN;
     if (packet->flags & HTTP_PACKET_END) {
         /* End of input */
         httpFinalizeInput(stream);
-        if (stream->rx->remainingContent > 0) {
+        //  HTTP/2 bodies have no declared length to fall short of
+        if (stream->rx->remainingContent > 0 && stream->net->protocol < 2) {
             httpError(stream, HTTP_CODE_BAD_REQUEST, "Client supplied insufficient body data");
-            packet = createFastPacket(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
+            type = FAST_ABORT_REQUEST;
+            packet = httpCreateDataPacket(0);
         }
     }
     if (req->heldBody) {
         if (!(packet->flags & HTTP_PACKET_END)) {
-            mprAddItem(req->heldBody, packet);
+            // The held body has no flow control, so it is bounded. Larger bodies must declare a length
+            req->heldBytes += httpGetPacketLength(packet);
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && req->heldBytes > stream->limits->rxFormSize) {
+                if (!stream->error) {
+                    httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                        "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                        (int64) stream->limits->rxFormSize);
+                }
+                mprClearList(req->heldBody);
+            } else {
+                mprAddItem(req->heldBody, packet);
+            }
+            return;
+        }
+        if (stream->error) {
+            req->heldBody = 0;
+            putFastRecords(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
             return;
         }
         httpCreateCGIParams(stream);
@@ -663,12 +1002,11 @@ static void fastIncomingRequestPacket(HttpQueue *q, HttpPacket *packet)
         }
         req->heldBody = 0;
     }
-    putFastRecords(q, FAST_STDIN, packet);
+    putFastRecords(q, type, packet);
 
     /*
-        Body packets are sent to this routine directly, so stream->readq->count never increments and the generic
-        room test upstream always finds space no matter how far behind the FastCGI app is. Suspend the read queue
-        while the app is behind; fastConnectorOutgoingService resumes it as the connection drains.
+        Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while the
+        app is behind; fastConnectorOutgoingService resumes it as the connection drains.
      */
     if (req->socket && req->connWriteq->count >= req->connWriteq->max) {
         httpSuspendQueue(q);
@@ -708,9 +1046,13 @@ static void fastHandlerCommsResponse(FastRequest *req)
 }
 
 
-/*
-    Report an app lost before completing a request. Runs on the request's dispatcher, without the fast lock.
- */
+static void fastHandlerClosedResponse(FastRequest *req)
+{
+    fastHandlerLost(req, FAST_APP_CLOSED);
+}
+
+
+// Report an app lost before completing a request. Runs on the request's dispatcher, without the fast lock.
 static void fastHandlerLost(FastRequest *req, int type)
 {
     Fast    *fast;
@@ -722,7 +1064,7 @@ static void fastHandlerLost(FastRequest *req, int type)
     registered = mprLookupItem(req->app->requests, req) >= 0;
     unlock(fast);
     if (!registered) {
-        //  Closed before this event ran (on the same dispatcher), so the stream may now serve another request
+        // Closed before this event ran, so the stream may now serve another request
         return;
     }
     net = req->stream->net;
@@ -739,7 +1081,8 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
     HttpStream *stream;
     HttpRx     *rx;
     MprBuf     *buf;
-    int        status, protoStatus;
+    uint       appStatus;
+    int        i, protoStatus;
 
     stream = req->stream;
 
@@ -747,16 +1090,17 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
         /* Request already complete and stream has been recycled (prepared for next request) */
         return;
     }
-    if ((type == FAST_COMMS_ERROR || type == FAST_REAP) && retryFastRequest(req)) {
+    if ((type == FAST_COMMS_ERROR || type == FAST_REAP || type == FAST_APP_CLOSED) && retryFastRequest(req)) {
         return;
     }
     if (type == FAST_COMMS_ERROR) {
         httpError(stream, HTTP_ABORT | HTTP_CODE_COMMS_ERROR, "FastRequest: comms error");
 
+    } else if (type == FAST_APP_CLOSED) {
+        httpError(stream, HTTP_CODE_BAD_GATEWAY, "FastCGI app closed the connection before ending the request");
+
     } else if (type == FAST_REAP) {
-        /*
-            The app died before answering
-         */
+        // The app died before answering
         if (req->app && req->app->noexec) {
             httpError(stream, HTTP_CODE_BAD_GATEWAY, "Cannot execute FastCGI program");
         } else {
@@ -771,13 +1115,14 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
         buf = packet->content;
         rx = stream->rx;
 
-        status = mprGetCharFromBuf(buf) << 24 | mprGetCharFromBuf(buf) << 16 |
-                 mprGetCharFromBuf(buf) << 8  | mprGetCharFromBuf(buf);
+        for (appStatus = 0, i = 0; i < 4; i++) {
+            appStatus = (appStatus << 8) | ((uint) mprGetCharFromBuf(buf) & 0xFF);
+        }
         protoStatus = mprGetCharFromBuf(buf);
         mprAdjustBufStart(buf, 3);
 
         if (protoStatus == FAST_REQUEST_COMPLETE) {
-            httpLogStream(stream, "rx.fast", "context", "msg:Request complete, id:%d, status:%d", req->id, status);
+            httpLogStream(stream, "rx.fast", "context", "msg:Request complete, id:%d, status:%u", req->id, appStatus);
             req->ended = 1;
 
         } else if (protoStatus == FAST_CANT_MPX_CONN) {
@@ -807,13 +1152,13 @@ static void fastHandlerResponse(FastRequest *req, int type, HttpPacket *packet)
 
     } else if (type == FAST_STDOUT && packet) {
         if (!req->parsedHeaders) {
-            //  The header block may span records, so hold the output until it is complete
+            // The header block may span records, so hold the output until it is complete
             if (req->headers) {
                 httpJoinPacket(req->headers, packet);
                 packet = req->headers;
             }
             if (!maParseCgiResponse(stream, packet->content, "FastCGI", 0, NULL, &req->declaredLength)) {
-                req->headers = stream->error ? 0 : packet;
+                req->headers = (stream->error || stream->tx->finalizedOutput) ? 0 : packet;
                 return;
             }
             req->headers = 0;
@@ -844,9 +1189,8 @@ static void forwardFastBody(FastRequest *req, HttpPacket *packet)
 
 
 /*
-    Reconcile the Content-Length the FastCGI app declared against the body bytes it actually produced.
-    The declared value frames the response and disables chunking, so a disagreement puts bytes on the
-    wire that do not match the response's own framing statement.
+    Reconcile the declared Content-Length against the body bytes produced. The declared value frames the response, so a
+    disagreement would put bytes on the wire that do not match it.
  */
 static void checkFastLength(FastRequest *req)
 {
@@ -915,74 +1259,44 @@ static void manageFastApp(FastApp *app, int flags)
 }
 
 
-static FastApp *getFastApp(Fast *fast, HttpStream *stream)
+static FastApp *acquireFastApp(Fast *fast, HttpStream *stream)
 {
-    FastApp  *app;
-    MprTicks timeout;
-    int      next;
-
-    timeout = mprGetTicks() + fast->waitTimeout;
-    app = NULL;
-    lock(fast);
+    FastApp *app;
+    int     next;
 
     /*
-        Locate a FastApp to serve the request. Use an idle app first. If none available, start a new app
-        if under the limits. Otherwise, wait for one to become available.
+        Locate a FastApp to serve the request. Use an idle app first, else start a new app if under the limits, else use
+        an app with spare multiplex capacity. Returns null if none is available or starting failed (stream has
+        an error).
      */
-    while (!app && mprGetTicks() < timeout) {
-        for (ITERATE_ITEMS(fast->idleApps, app, next)) {
-            if (app->destroy || app->destroyed) {
-                continue;
-            }
-            mprRemoveItemAtPos(fast->idleApps, next - 1);
-            mprAddItem(fast->apps, app);
-            break;
+    for (ITERATE_ITEMS(fast->idleApps, app, next)) {
+        if (app->destroy || app->destroyed) {
+            continue;
         }
-        if (!app) {
-            if (mprGetListLength(fast->apps) < fast->maxApps) {
-                if ((app = startFastApp(fast, stream)) != 0) {
-                    mprAddItem(fast->apps, app);
-                }
-                break;
-
-            } else {
-                /*
-                    Count selections (inUse), not registered requests: a request registers only after its socket
-                    connects, outside the lock, so an app selected but not yet connected would look free.
-                 */
-                for (ITERATE_ITEMS(fast->apps, app, next)) {
-                    if (!app->destroy && !app->destroyed && app->inUse < fast->multiplex) {
-                        break;
-                    }
-                }
-                if (app) {
+        mprRemoveItemAtPos(fast->idleApps, next - 1);
+        mprAddItem(fast->apps, app);
+        break;
+    }
+    if (!app) {
+        if (mprGetListLength(fast->apps) < fast->maxApps) {
+            if ((app = startFastApp(fast, stream)) != 0) {
+                mprAddItem(fast->apps, app);
+            }
+        } else {
+            // Reserve the app during selection as connection and registration happen after unlocking
+            for (ITERATE_ITEMS(fast->apps, app, next)) {
+                if (!app->destroy && !app->destroyed && app->inUse < fast->multiplex) {
                     break;
                 }
-                unlock(fast);
-                mprYield(MPR_YIELD_STICKY);
-
-                mprWaitForCond(fast->cond, TPS);
-
-                mprResetYield();
-                lock(fast);
-                mprLog("fast", 0, "Waiting for fastCGI app to become available, running %d", mprGetListLength(
-                           fast->apps));
-#if ME_DEBUG
-                fastInfo(NULL, NULL);
-#endif
             }
         }
     }
     if (app) {
         app->lastActive = mprGetTicks();
         app->inUse++;
-    } else {
-        mprLog("fast", 0, "Cannot acquire available fastCGI app, running %d", mprGetListLength(fast->apps));
     }
-    unlock(fast);
     return app;
 }
-
 
 /*
     Start a new FastCGI app process. Called with lock(fast)
@@ -1029,7 +1343,7 @@ static FastApp *startFastApp(Fast *fast, HttpStream *stream)
          */
         app->pid = maLaunchProgram(command, argv, NULL, listen->fd, FAST_DEBUG, &execErrno);
 
-        //  Close without a shutdown as this is duped for the child
+        // Close without a shutdown as this is duped for the child
         close(listen->fd);
         listen->fd = -1;
 
@@ -1079,17 +1393,13 @@ static cchar *buildFastArgs(FastApp *app, HttpStream *stream, int *argcp, cchar 
         actionProgram = argv[0];
 
     } else if (tx->ext) {
-        /*
-            Action is keyed by MIME type, so the extension must be resolved to one first. See the
-            same call in cgiHandler.c: mprGetMimeProgram matches on the type, so an extension passed
-            here matches nothing and no interpreter is ever selected.
-         */
+        // Action is keyed by MIME type, so resolve the extension to one first
         mimeType = mprLookupMime(rx->route->mimeTypes, tx->ext);
         actionProgram = mprGetMimeProgram(rx->route->mimeTypes, mimeType);
     }
     /*
-        Launch with no request-derived arguments: the app is reused across requests.
-        Pass request data through FCGI_PARAMS; non-option arguments may change the listening endpoint.
+        Launch with no request-derived arguments: the app is reused across requests and arguments may change the
+        listening endpoint. Request data goes through FCGI_PARAMS.
      */
     argv = mprAlloc(2 * sizeof(char*));
     argv[0] = sclone(actionProgram ? actionProgram : tx->filename);
@@ -1125,17 +1435,17 @@ static void reapSignalHandler(FastApp *app, MprSignal *sp)
         if (mprLookupItem(app->fast->idleApps, app) >= 0) {
             mprRemoveItem(app->fast->idleApps, app);
         }
+        mprRemoveItem(app->fast->stopping, app);
         app->destroyed = 1;
         app->pid = 0;
         closeAppSockets(app);
 
         /*
-            Notify all requests on their relevant dispatcher
-            Introduce a short delay (1) in the unlikely event that a FastCGI program witout keep alive exits and we
-            get notified before the I/O response is received.
+            Notify all requests on their dispatcher. Delay 10 msec in case a program without keep alive exits before the
+            response is read.
          */
         for (ITERATE_ITEMS(app->requests, req, next)) {
-            mprCreateLocalEvent(req->stream->dispatcher, "fast-reap", 0, fastHandlerReapResponse, req, 10);
+            mprCreateLocalEvent(req->stream->dispatcher, "fast-reap", 10, fastHandlerReapResponse, req, 0);
         }
     }
     unlock(fast);
@@ -1143,17 +1453,31 @@ static void reapSignalHandler(FastApp *app, MprSignal *sp)
 
 
 /*
-    Kill the FastCGI app due to error or maxRequests limit being exceeded
+    Kill the FastCGI app due to error or maxRequests limit being exceeded. An app that ignores SIGTERM is sent SIGKILL
+    after the grace period.
  */
 static void killFastApp(FastApp *app)
 {
     lock(app->fast);
-    if (app->pid) {
+    if (app->pid && !app->terminated) {
         httpLog(app->trace, "fast", "context", "msg:Kill FastCGI process, pid:%d", app->pid);
-        if (app->pid) {
-            kill(app->pid, SIGTERM);
-            app->destroyed = 1;
-        }
+        kill(app->pid, SIGTERM);
+        app->destroyed = 1;
+        app->terminated = 1;
+        mprAddItem(app->fast->stopping, app);
+        mprCreateEvent(NULL, "fast-kill", FAST_STOP_GRACE, killStuckFastApp, app, MPR_EVENT_QUICK);
+    }
+    unlock(app->fast);
+}
+
+
+// The app has not been reaped since it was sent SIGTERM
+static void killStuckFastApp(FastApp *app, MprEvent *event)
+{
+    lock(app->fast);
+    if (app->pid > 0) {
+        httpLog(app->trace, "fast", "error", "msg:FastCGI process ignored SIGTERM, pid:%d", app->pid);
+        kill(app->pid, SIGKILL);
     }
     unlock(app->fast);
 }
@@ -1162,15 +1486,11 @@ static void killFastApp(FastApp *app)
 /*
     Create a socket connection to the FastCGI app. Retry if the FastCGI is not yet ready.
  */
-static MprSocket *getFastSocket(FastApp *app)
+static MprSocket *getFastSocket(FastApp *app, bool *retry)
 {
     MprSocket *socket;
-    MprTicks  timeout;
-    int       backoff, connected;
 
-    connected = 0;
-    backoff = 1;
-
+    *retry = 0;
     while ((socket = mprPopItem(app->sockets)) != 0) {
         mprRemoveSocketHandler(socket);
         if (socket->flags & (MPR_SOCKET_EOF | MPR_SOCKET_DISCONNECTED) || !isIdleSocketAlive(socket)) {
@@ -1179,40 +1499,18 @@ static MprSocket *getFastSocket(FastApp *app)
         }
         return socket;
     }
-    timeout = mprGetTicks() + FAST_CONNECT_TIMEOUT;
-    while (!app->destroyed) {
-        httpLog(app->trace, "fast.rx", "request", "FastCGI connect, ip:%s, port:%d", app->ip, app->port);
-        socket = mprCreateSocket();
-        if (mprConnectSocket(socket, app->ip, app->port, MPR_SOCKET_NODELAY) == 0) {
-            connected = 1;
-            break;
-        }
-        /*
-            A launched app that has already been reaped is not going to start listening
-         */
-        if (app->fast->launch && app->exitStatus >= 0) {
-            break;
-        }
-        if (mprGetTicks() >= timeout) {
-            break;
-        }
-        //  WARNING: yields
-        mprSleep(backoff);
-        backoff = backoff * 2;
-        if (backoff > 50) {
-            mprLog("fast", 2, "FastCGI retry connect to %s:%d", app->ip, app->port);
-            if (backoff > 2000) {
-                backoff = 2000;
-            }
-        }
+    if (app->destroyed) {
+        return 0;
     }
-    if (!connected) {
-        mprLog("fast error", 0, "Cannot connect to FastCGI at %s port %d", app->ip, app->port);
-        socket = 0;
+    httpLog(app->trace, "fast.rx", "request", "FastCGI connect, ip:%s, port:%d", app->ip, app->port);
+    socket = mprCreateSocket();
+    if (mprConnectSocket(socket, app->ip, app->port, MPR_SOCKET_NODELAY) == 0) {
+        return socket;
     }
-    return socket;
+    // Wait only for a launched app that is starting. An external app that refuses a connection is down
+    *retry = app->fast->launch && app->exitStatus < 0;
+    return 0;
 }
-
 
 /*
     Add the FastCGI spec packet header to the packet->prefix
@@ -1260,7 +1558,7 @@ static HttpPacket *createFastPacket(HttpQueue *q, int type, HttpPacket *packet)
     *buf = 0;
     mprAdjustBufEnd(packet->prefix, 8);
 
-    httpLog(req->trace, "tx.fast", "packet", "msg:FastCGI tx packet, type:%s, id:%d, lenth:%ld", fastTypes[type],
+    httpLog(req->trace, "tx.fast", "packet", "msg:FastCGI tx packet, type:%s, id:%d, length:%zd", fastTypes[type],
             req->id, len);
     return packet;
 }
@@ -1296,6 +1594,11 @@ static void prepFastRequestParams(HttpQueue *q)
     req = q->queueData;
     stream = q->stream;
     rx = stream->rx;
+
+    if (!maCheckCgiParamNames(stream, rx->params, rx->route->envPrefix)) {
+        putFastRecords(q, FAST_ABORT_REQUEST, httpCreateDataPacket(0));
+        return;
+    }
 
     packet = httpCreateDataPacket(stream->limits->headerSize);
     packet->data = req;
@@ -1334,26 +1637,15 @@ static void putFastRecords(HttpQueue *q, int type, HttpPacket *packet)
 /*
     Setup the request. Must be called locked.
  */
-static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket *socket)
+static FastRequest *allocFastRequest(Fast *fast, HttpStream *stream)
 {
     FastRequest *req;
 
     req = mprAllocObj(FastRequest, manageFastRequest);
     req->stream = stream;
-    req->socket = socket;
     req->declaredLength = -1;
     req->trace = stream->trace;
-    req->fast = app->fast;
-    req->app = app;
-
-    if (app->nextID >= MAXINT64) {
-        app->nextID = 1;
-    }
-    req->id = app->nextID++ % FAST_MAX_ID;
-    if (req->id == 0) {
-        req->id = app->nextID++ % FAST_MAX_ID;
-    }
-    assert(req->id);
+    req->fast = fast;
 
     req->connReadq = httpCreateQueue(stream->net, stream, HTTP->fastConnector, HTTP_QUEUE_RX, 0);
     req->connWriteq = httpCreateQueue(stream->net, stream, HTTP->fastConnector, HTTP_QUEUE_TX, 0);
@@ -1369,6 +1661,16 @@ static FastRequest *allocFastRequest(FastApp *app, HttpStream *stream, MprSocket
 }
 
 
+static FastRequest *createFastRequest(Fast *fast, HttpStream *stream, HttpQueue *q)
+{
+    FastRequest *req;
+
+    req = allocFastRequest(fast, stream);
+    req->handlerq = q;
+    q->queueData = q->pair->queueData = req;
+    return req;
+}
+
 static void manageFastRequest(FastRequest *req, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
@@ -1382,6 +1684,10 @@ static void manageFastRequest(FastRequest *req, int flags)
         mprMark(req->connWriteq);
         mprMark(req->headers);
         mprMark(req->heldBody);
+        mprMark(req->timer);
+        mprMark(req->event);
+        mprMark(req->early);
+        mprMark(req->readq);
     }
 }
 
@@ -1467,7 +1773,7 @@ static void fastConnectorIncomingService(HttpQueue *q)
         }
         packet->type = type;
 
-        httpLog(req->trace, "rx.fast", "packet", "msg:FastCGI rx packet, type:%s, id:%d, length:%ld, padding %ld",
+        httpLog(req->trace, "rx.fast", "packet", "msg:FastCGI rx packet, type:%s, id:%d, length:%zd, padding %zd",
                 fastTypes[type], requestID, len, padLength);
 
         /*
@@ -1501,9 +1807,11 @@ static void fastConnectorIO(FastRequest *req, MprEvent *event)
     HttpNet    *net;
     HttpPacket *packet;
     ssize      nbytes;
+    bool       closed;
 
     fast = req->fast;
     net = req->stream->net;
+    closed = 0;
 
     if (req->eof) {
         // Network connection to client has been destroyed
@@ -1524,8 +1832,16 @@ static void fastConnectorIO(FastRequest *req, MprEvent *event)
                 httpJoinPacketForService(req->connReadq, packet, 0);
                 httpServiceQueue(req->connReadq);
             }
+            // Closed without ending the request: the app crashed or dropped the connection
+            if (req->eof && !req->ended) {
+                req->app->destroy = 1;
+                closed = 1;
+            }
         }
         unlock(fast);
+    }
+    if (closed) {
+        mprCreateLocalEvent(req->stream->dispatcher, "fast-closed", 0, fastHandlerClosedResponse, req, 0);
     }
     req->app->lastActivity = net->http->now;
 
@@ -1546,9 +1862,7 @@ static void idleSocketIO(MprSocket *sp, MprEvent *event)
 }
 
 
-/*
-    An idle connection has nothing to read. Readable means the app closed it or exited before its event ran.
- */
+// An idle connection has nothing to read. Readable means the app closed it or exited
 static bool isIdleSocketAlive(MprSocket *sp)
 {
     char    byte;
@@ -1651,9 +1965,7 @@ static void fastConnectorOutgoingService(HttpQueue *q)
     }
     req->app->lastActivity = q->net->http->now;
 
-    /*
-        Resume reading the request body now the app has taken what fastIncomingRequestPacket queued for it.
-     */
+    // Resume reading the request body now the app has taken what was queued
     if (q->count < q->max && httpIsQueueSuspended(req->stream->readq)) {
         httpResumeQueue(req->stream->readq, 0);
     }
@@ -1837,22 +2149,21 @@ static void encodeFastName(HttpPacket *packet, cchar *name, cchar *value)
 static void copyFastInner(HttpPacket *packet, cchar *key, cchar *value, cchar *prefix)
 {
     FastRequest *req;
+    cchar       *name;
 
     req = packet->data;
-    if (prefix) {
-        key = sjoin(prefix, key, NULL);
-    }
+    name = maMakeCgiVarName(prefix, key);
     /*
-        FastCGI params become environment variables in the application, so the same names a CGI child
-        must not receive are unsafe here, HTTP_PROXY above all. See httpIsCgiVarBlocked().
+        FastCGI params become environment variables in the application, so the names a CGI child must not receive are
+        unsafe here too. See httpIsCgiVarBlocked().
      */
-    if (httpIsCgiVarBlocked(key)) {
-        httpLog(req->trace, "tx.fast", "detail", "msg:Dropped unsafe FastCGI env, key:%s", key);
+    if (httpIsCgiVarBlocked(name)) {
+        httpLog(req->trace, "tx.fast", "detail", "msg:Dropped unsafe FastCGI env, key:%s", name);
         return;
     }
-    httpLog(req->trace, "tx.fast", "detail", "msg:FastCGI env, key:%s, value:%s", key,
-            httpIsRedactedHeader(key) ? "[redacted]" : value);
-    encodeFastName(packet, key, value);
+    httpLog(req->trace, "tx.fast", "detail", "msg:FastCGI env, key:%s, value:%s", name,
+            httpIsRedactedHeader(name) ? "[redacted]" : value);
+    encodeFastName(packet, name, value);
 }
 
 
@@ -1860,29 +2171,42 @@ static void copyFastVars(HttpPacket *packet, MprHash *vars, cchar *prefix)
 {
     FastRequest *req;
     MprKey      *kp;
+    cchar       *value;
 
     req = packet->data;
     for (ITERATE_KEYS(vars, kp)) {
-        if (!kp->data) {
+        if ((value = kp->data) == 0) {
             continue;
         }
-        /*
-            Exclude hop-by-hop headers and underscore names that alias hyphenated environment variables.
-         */
-        if (vars == req->stream->rx->headers && (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key))) {
-            continue;
+        if (vars == req->stream->rx->headers) {
+            // Exclude hop-by-hop headers and underscore names that alias hyphenated variables
+            if (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key)) {
+                continue;
+            }
+            if (scaselessmatch(kp->key, "cookie") && (value = maGetGatewayCookies(req->stream, value)) == 0) {
+                continue;
+            }
         }
-        copyFastInner(packet, kp->key, kp->data, prefix);
+        copyFastInner(packet, kp->key, value, prefix);
     }
 }
 
 
 static void copyFastParams(HttpPacket *packet, MprJson *params, cchar *prefix)
 {
-    MprJson *param;
-    int     i;
+    FastRequest *req;
+    MprJson     *param;
+    cchar       *name;
+    int         i;
 
+    req = packet->data;
     for (ITERATE_JSON(params, param, i)) {
+        // A parameter may not take the name of a variable the server defines, whatever the prefix
+        name = maMakeCgiVarName(prefix, param->name);
+        if (httpIsCgiParamBlocked(req->stream, name)) {
+            httpLog(req->trace, "tx.fast", "detail", "msg:Dropped parameter naming a server variable, key:%s", name);
+            continue;
+        }
         copyFastInner(packet, param->name, param->value, prefix);
     }
 }
@@ -1962,6 +2286,16 @@ static int fastConnectDirective(MaState *state, cchar *key, cchar *value)
                 return MPR_ERR_BAD_SYNTAX;
             }
         }
+    }
+    if (fast->port == 0 && !fast->launch) {
+        mprLog("fast error", 0, "FastConnect %s needs a port unless the app is launched", fast->endpoint);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    // A launched app inherits this listening socket. Require an address to avoid binding every interface
+    if (fast->launch && (fast->ip == 0 || *fast->ip == '\0' || smatch(fast->ip, "*"))) {
+        mprLog("fast error", 0, "FastConnect %s launch needs an explicit address, such as 127.0.0.1:%d",
+            fast->endpoint, fast->port);
+        return MPR_ERR_BAD_SYNTAX;
     }
     /*
         Pre-test the endpoint

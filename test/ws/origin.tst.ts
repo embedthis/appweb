@@ -42,7 +42,7 @@ teq(await handshake('/ws/echo', `https://${HOST}`), 403, 'another scheme is anot
 //  A listed origin, and nothing else
 teq(await handshake('/wsorigin-list', 'https://a.example'), 101, 'a listed origin must upgrade')
 teq(await handshake('/wsorigin-list', 'https://b.example'), 403, 'an unlisted origin must be refused')
-teq(await handshake('/wsorigin-list', `http://${HOST}`), 403, 'a list replaces the same-origin default')
+teq(await handshake('/wsorigin-list', `http://${HOST}`), 101, 'a list extends the same-origin default')
 
 //  Any origin
 teq(await handshake('/wsorigin-any', 'https://b.example'), 101, '"*" must admit any origin')

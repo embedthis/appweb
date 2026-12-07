@@ -8,6 +8,24 @@
 
 #include    "appweb.h"
 
+/************************************* Code ***********************************/
+/*
+    All gateways withhold the session cookie on authenticated routes. On open routes, forward a same-name
+    backend cookie only if it does not identify a local session.
+ */
+PUBLIC cchar *maGetGatewayCookies(HttpStream *stream, cchar *cookies)
+{
+    HttpRoute *route;
+    cchar     *id, *name;
+
+    route = stream->rx->route;
+    name = route->cookie ? route->cookie : HTTP_SESSION_COOKIE;
+    if ((route->auth && route->auth->type) || ((id = httpGetCookie(stream, name)) != 0 && httpLookupSessionID(id))) {
+        return httpRemoveRequestCookie(cookies, name);
+    }
+    return cookies;
+}
+
 #if ME_COM_CGI || (ME_COM_FAST && ME_UNIX_LIKE)
 
 /********************************** Forwards **********************************/
@@ -21,31 +39,36 @@ static bool startsWithHeader(cchar *start, cchar *end);
 PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bool eof, cchar **location,
     MprOff *declaredLength)
 {
-    char    *endHeaders, *headers, *key, *value;
+    char    *endCrlf, *endHeaders, *endLf, *headers, *key, *target, *value;
     int64   length;
     ssize   blen, len;
     int     status;
     bool    hasHeaders, hasStatusLine;
 
-    //  The parser uses string functions, and the buffer may hold padding or the next record past its end
+    // Output after a refused header block or a replaced response must not alter it
+    if (stream->error || stream->tx->finalizedOutput) {
+        return 0;
+    }
+    // The parser uses string functions, so terminate the data
     mprAddNullToBuf(buf);
     headers = mprGetBufStart(buf);
     blen = mprGetBufLength(buf);
 
-    if ((endHeaders = sncontains(headers, "\r\n\r\n", blen)) == NULL) {
-        if ((endHeaders = sncontains(headers, "\n\n", blen)) == NULL) {
-            if (!eof && blen < ME_MAX_HEADERS) {
-
-                return 0;
-            }
-        }
-        len = 2;
-    } else {
+    // The header block ends at the first blank line
+    endCrlf = sncontains(headers, "\r\n\r\n", blen);
+    endLf = sncontains(headers, "\n\n", blen);
+    if (endCrlf && (!endLf || endCrlf < endLf)) {
+        endHeaders = endCrlf;
         len = 4;
+    } else {
+        endHeaders = endLf;
+        len = 2;
     }
-    /*
-        Detect body-only output before changing the buffer.
-     */
+    if (!endHeaders && !eof && blen < ME_MAX_HEADERS) {
+        return 0;
+    }
+    // Detect body-only output before changing the buffer
+    target = 0;
     hasStatusLine = strncmp((char*) buf->start, "HTTP/1.", 7) == 0;
     hasHeaders = endHeaders && startsWithHeader(buf->start, endHeaders);
     if (!hasStatusLine && !hasHeaders) {
@@ -61,7 +84,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
     }
     if (endHeaders) {
         while (mprGetBufLength(buf) > 0 && buf->start[0] && (buf->start[0] != '\r' && buf->start[0] != '\n')) {
-            //  The name must be a token: whitespace before the colon is forbidden (RFC 9112 5.1)
+            // The name must be a token: whitespace before the colon is forbidden (RFC 9112 5.1)
             key = getToken(buf, ":");
             if (!httpIsToken(key)) {
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s response header name", label);
@@ -76,9 +99,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 value[len - 1] = '\0';
                 len--;
             }
-            /*
-                Reject embedded CR/LF to prevent response splitting.
-             */
+            // Reject embedded CR/LF to prevent response splitting
             if (schr(value, '\r') || schr(value, '\n')) {
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "%s response header contains a control character", label);
                 return 0;
@@ -87,16 +108,10 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 httpIsRedactedHeader(key) ? "[redacted]" : value);
 
             if (scaselesscmp(key, "location") == 0) {
-                if (location) {
-                    *location = value;
-                } else {
-                    httpRedirectUri(stream, HTTP_CODE_MOVED_TEMPORARILY, value);
-                }
+                target = value;
 
             } else if (scaselesscmp(key, "status") == 0) {
-                /*
-                    Relay only final statuses because the program may write a body.
-                 */
+                // Relay only final statuses because the program may write a body
                 if ((status = httpParseStatus(value)) < HTTP_CODE_OK) {
                     httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s status: %s", label, value);
                     return 0;
@@ -111,7 +126,7 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
                 }
 
             } else if (scaselesscmp(key, "transfer-encoding") == 0) {
-                //  A message must not carry both Content-Length and Transfer-Encoding
+                // A message must not carry both Content-Length and Transfer-Encoding
                 httpError(stream, HTTP_CODE_BAD_GATEWAY, "%s response declares an unsupported Transfer-Encoding",
                     label);
                 return 0;
@@ -131,13 +146,56 @@ PUBLIC bool maParseCgiResponse(HttpStream *stream, MprBuf *buf, cchar *label, bo
         }
         buf->start = endHeaders;
     }
+    // Redirect after all headers are parsed so a later Content-Length or Status cannot reframe it
+    if (target) {
+        if (location) {
+            *location = target;
+        } else {
+            httpRedirectUri(stream, HTTP_CODE_MOVED_TEMPORARILY, target);
+        }
+    }
     return 1;
 }
 
 
-/*
-    Parse the status line: "HTTP/1.x CODE [REASON]"
- */
+PUBLIC char *maMakeCgiVarName(cchar *prefix, cchar *key)
+{
+    char *cp, *name;
+
+    name = prefix ? sjoin(prefix, key, NULL) : sclone(key);
+    for (cp = name; *cp; cp++) {
+        if (*cp == '-') {
+            *cp = '_';
+        } else {
+            *cp = (char) toupper((uchar) *cp);
+        }
+    }
+    return name;
+}
+
+
+// CGI uppercases names and maps hyphens to underscores: distinct parameters must stay distinct
+PUBLIC bool maCheckCgiParamNames(HttpStream *stream, MprJson *params, cchar *prefix)
+{
+    MprHash *names;
+    MprJson *param;
+    cchar   *name;
+    int     i;
+
+    names = mprCreateHash(0, MPR_HASH_STABLE);
+    for (ITERATE_JSON(params, param, i)) {
+        name = maMakeCgiVarName(prefix, param->name);
+        if (mprLookupKeyEntry(names, name)) {
+            httpError(stream, HTTP_CODE_BAD_REQUEST, "Request parameters share the CGI variable name %s", name);
+            return 0;
+        }
+        mprAddKey(names, name, name);
+    }
+    return 1;
+}
+
+
+// Parse the status line: "HTTP/1.x CODE [REASON]"
 static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
 {
     char    *protocol, *status;
@@ -152,7 +210,7 @@ static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
         httpError(stream, HTTP_CODE_BAD_GATEWAY, "Unsupported %s protocol", label);
         return 0;
     }
-    //  The rest of the line is the status code and optional reason phrase, as in a Status header
+    // The rest is the status code and optional reason phrase, as in a Status header
     status = strim(getToken(buf, "\n"), "\r", MPR_TRIM_END);
     if ((code = httpParseStatus(status)) < HTTP_CODE_OK) {
         httpError(stream, HTTP_CODE_BAD_GATEWAY, "Bad %s status: %s", label, status);
@@ -163,9 +221,7 @@ static bool parseStatusLine(HttpStream *stream, MprBuf *buf, cchar *label)
 }
 
 
-/*
-    Test if output begins with a header field: a token name then a colon on the first line
- */
+// Test if output begins with a header field: a token name then a colon on the first line
 static bool startsWithHeader(cchar *start, cchar *end)
 {
     cchar *colon;
@@ -177,9 +233,7 @@ static bool startsWithHeader(cchar *start, cchar *end)
 }
 
 
-/*
-    Advance past the delimiter. Return an empty string if it is absent.
- */
+// Advance past the delimiter. Return an empty string if it is absent.
 static char *getToken(MprBuf *buf, cchar *delim)
 {
     char  *token, *nextToken;

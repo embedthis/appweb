@@ -18,3 +18,7 @@ ttrue(await get(ENDPOINT + '/index.html',
 
 //  The same request without a client certificate is refused
 ttrue((await get(ENDPOINT + '/index.html', {ca: CA})).startsWith('FAIL'))
+
+//  SSLVerifyClient alone verifies the issuer: a self-signed client certificate is refused
+ttrue((await get(ENDPOINT + '/index.html',
+    {ca: CA, clientCert: cert('self.crt'), key: cert('self.key')})).startsWith('FAIL'))

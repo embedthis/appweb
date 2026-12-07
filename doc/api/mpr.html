@@ -327,6 +327,7 @@ The MPR provides a high-performance thread-pool to share threads as required to 
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#mpr_8h_1acdda62c3b86f55ac5fb8aeb7577e793a" class="nameRef">mprJoinPath</a>(cchar *base, cchar *path)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Join paths.</td></tr>
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#mpr_8h_1af830a34e57be320edb599e4b531d74da" class="nameRef">mprJoinPathExt</a>(cchar *path, cchar *ext)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Join an extension to a path.</td></tr>
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#mpr_8h_1a762f62a5d048a067087092f7f783cad8" class="nameRef">mprJoinPaths</a>(cchar *base, ...)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Join paths.</td></tr>
+<tr class="apiDef"><td class="apiType">int</td><td><a href="#mpr_8h_1a562d10d173fd53eb8db1711c8c1ae890" class="nameRef">mprJsonSetValue</a>(struct MprJsonParser *parser, <a href="#struct_mpr_json" class="ref">MprJson</a> *obj, cchar *name, <a href="#struct_mpr_json" class="ref">MprJson</a> *child)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Store a parsed JSON value as a property.</td></tr>
 <tr class="apiDef"><td class="apiType"><a href="#struct_mpr_list" class="ref">MprList</a> *</td><td><a href="#mpr_8h_1a6f0672f4d59870af9b7ba192c5ab9384" class="nameRef">mprJsonToEnv</a>(<a href="#struct_mpr_json" class="ref">MprJson</a> *json, cchar *prefix, <a href="#struct_mpr_list" class="ref">MprList</a> *list)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Convert a JSON object to a string of environment variables.</td></tr>
 <tr class="apiDef"><td class="apiType"><a href="#struct_mpr_hash" class="ref">MprHash</a> *</td><td><a href="#mpr_8h_1ab79e2004612cf322ae66e6bf1b58624e" class="nameRef">mprJsonToHash</a>(<a href="#struct_mpr_json" class="ref">MprJson</a> *json)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Convert a JSON object into a Hash object.</td></tr>
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#mpr_8h_1a40fe70c168712e6e9b6d89dd84ca1113" class="nameRef">mprJsonToString</a>(<a href="#struct_mpr_json" class="ref">MprJson</a> *obj, int flags)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Serialize a JSON object into a string.</td></tr>
@@ -367,6 +368,7 @@ The MPR provides a high-performance thread-pool to share threads as required to 
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#mpr_8h_1a5c43b80274f98cb355a25b1cefcc93df" class="nameRef">mprNormalizePath</a>(cchar *path)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Normalize a path.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#mpr_8h_1ac3ea30ea8cd57eb5767f1d2ae87b13d2" class="nameRef">mprNotifyOn</a>(<a href="#struct_mpr_wait_handler" class="ref">MprWaitHandler</a> *wp, int mask)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Begin I/O notification services on a wait handler.</td></tr>
 <tr class="apiDef"><td class="apiType"><a href="#struct_mpr_file" class="ref">MprFile</a> *</td><td><a href="#mpr_8h_1a7c2b7b9e2b2aa88b4d742f9b2c5ccfd7" class="nameRef">mprOpenFile</a>(cchar *filename, int omode, int perms)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Open a file.</td></tr>
+<tr class="apiDef"><td class="apiType">struct MprFile *</td><td><a href="#mpr_8h_1a558bce41a1fb06d886c285a6821eb252" class="nameRef">mprOpenLogFile</a>(cchar *path, int mode)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Open a log file, refusing a path that is a symbolic link, a hard link or not a regular file.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#mpr_8h_1adbc113c2a4d14de7a12114eda5b1e733" class="nameRef">mprParseArgs</a>(char *command, char **argv, int maxArgs)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Make a argv style array of command arguments.</td></tr>
 <tr class="apiDef"><td class="apiType">void MprJson *</td><td><a href="#mpr_8h_1a0de687b086c6e81c5c8e32c999cdc29f" class="nameRef">mprParseJson</a>(cchar *str)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Parse a JSON string into an object tree.</td></tr>
 <tr class="apiDef"><td class="apiType"><a href="#struct_mpr_json" class="ref">MprJson</a> *</td><td><a href="#mpr_8h_1a006af99fb3614d9088e5ee1c5b030fc0" class="nameRef">mprParseJsonEx</a>(cchar *str, <a href="#struct_mpr_json_callback" class="ref">MprJsonCallback</a> *callback, void *data, <a href="#struct_mpr_json" class="ref">MprJson</a> *obj, cchar **errorMsg)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Extended JSON parsing from a JSON string into an object tree.</td></tr>
@@ -707,6 +709,7 @@ The MPR provides a high-performance thread-pool to share threads as required to 
 <tr class="apiDef"><td class="apiName"><a href="#struct_mpr_mutex" class="nameRef">MprMutex</a></td><td class="apiBrief">Multithreading lock control structure.</td></tr>
 <tr class="apiDef"><td class="apiName"><a href="#mpr_8h_1a87e9f435008723c7b1489af1944c6e20" class="nameRef">MprOff</a></td><td class="apiBrief">Signed file offset data type.</td></tr>
 <tr class="apiDef"><td class="apiName"><a href="#struct_mpr_path" class="nameRef">MprPath</a></td><td class="apiBrief">Path (filename) Information.</td></tr>
+<tr class="apiDef"><td class="apiName"><a href="#mpr_8h_1a756307237345f40e73c7497e465e3e56" class="nameRef">MprPid</a></td><td class="apiBrief">Process identifier of a command.</td></tr>
 <tr class="apiDef"><td class="apiName"><a href="#struct_mpr_region" class="nameRef">MprRegion</a></td><td class="apiBrief">Memmory regions allocated from the O/S.</td></tr>
 <tr class="apiDef"><td class="apiName"><a href="#struct_mpr_rom_inode" class="nameRef">MprRomInode</a></td><td class="apiBrief">A RomInode is created for each file in the Rom file system.</td></tr>
 <tr class="apiDef"><td class="apiName"><a href="#struct_mpr_signal" class="nameRef">MprSignal</a></td><td class="apiBrief">Signal control structure.</td></tr>
@@ -766,6 +769,10 @@ The MPR provides a high-performance thread-pool to share threads as required to 
 <td>#define</td><td><a href="#mpr_8h_1a7549efce8364c46312d12d2a2fa4750a" class="nameRef">ME_MPR_ASSERT_FATAL</a>&nbsp;&nbsp;&nbsp;0</td>
 </tr>
 <tr class="apiBrief"><td>&nbsp;</td><td>Abort after logging a failed assert (needs ME_MPR_DEBUG_LOGGING).</td></tr>
+<tr class="apiDef">
+<td>#define</td><td><a href="#mpr_8h_1a4a3f6b6a507b6db4367456882ac18392" class="nameRef">ME_MPR_CMD_PIPE_SIZE</a>&nbsp;&nbsp;&nbsp;(256 * 1024)</td>
+</tr>
+<tr class="apiBrief"><td>&nbsp;</td><td>Windows command pipe buffer size.</td></tr>
 <tr class="apiDef">
 <td>#define</td><td><a href="#mpr_8h_1a9d90dbb86522baf78c10b9aa51078770" class="nameRef">ME_MPR_MAX_PASSWORD</a>&nbsp;&nbsp;&nbsp;256</td>
 </tr>
@@ -2000,6 +2007,16 @@ Notifiers are called if a low memory condition exists
   <div class="apiDetail">
 <p>Signed file offset data type.</p>
 Supports large files greater than 4GB in size on all systems
+  </div>
+</div>
+<a name="mpr_8h_1a756307237345f40e73c7497e465e3e56"></a>
+<div class="api">
+  <div class="prototype">
+    typedef int MprPid
+  </div>
+  <div class="apiDetail">
+<p>Process identifier of a command.</p>
+A VxWorks command is a task and its id is pointer sized (TASK_ID)
   </div>
 </div>
 <a name="mpr_8h_1ac4a10702a0dc44988261064f0ec18dd8"></a>
@@ -3862,10 +3879,10 @@ Allocated argv.
 <tr><td class="param"><a class="ref" href="#struct_mpr_mutex">MprMutex</a> *</td><td>mutex</td><td>
 Multithread sync.
 </td></tr>
-<tr><td class="param">int</td><td>originalPid</td><td>
+<tr><td class="param"><a class="ref" href="#mpr_8h_1a756307237345f40e73c7497e465e3e56">MprPid</a></td><td>originalPid</td><td>
 Persistent copy of the pid.
 </td></tr>
-<tr><td class="param">int</td><td>pid</td><td>
+<tr><td class="param"><a class="ref" href="#mpr_8h_1a756307237345f40e73c7497e465e3e56">MprPid</a></td><td>pid</td><td>
 Process ID of the created process.
 </td></tr>
 <tr><td class="param">cchar *</td><td>program</td><td>
@@ -9837,6 +9854,27 @@ This is used to test if a block has been dynamically allocated
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
   </div>
 </div>
+<a name="mpr_8h_1a562d10d173fd53eb8db1711c8c1ae890"></a>
+<div class="api">
+  <div class="prototype">
+    int
+    mprJsonSetValue
+(struct MprJsonParser *parser, <a href="#struct_mpr_json" class="ref">MprJson</a> *obj, cchar *name, <a href="#struct_mpr_json" class="ref">MprJson</a> *child)
+  </div>
+  <div class="apiDetail">
+<p>Store a parsed JSON value as a property.</p>
+    <dl><dt><b>Description</b>:</dt><dd>This is the setValue callback the parser uses when <a class="ref" href="#struct_mpr_json_callback_1a6854b2dfcd377e65ea2c55d154480e37">MprJsonCallback.setValue</a> is not supplied. A caller that supplies its own setValue callback to <a class="ref" href="#mpr_8h_1a006af99fb3614d9088e5ee1c5b030fc0">mprParseJsonEx</a>, to count or filter the values as they are parsed, calls this to store each value it accepts.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">parser</td><td>JSON parser.</td></tr>
+    <tr><td class="param">obj</td><td>Object or array receiving the value.</td></tr>
+    <tr><td class="param">name</td><td>Allocated property name, owned by the value once stored. NULL for an array element.</td></tr>
+    <tr><td class="param">child</td><td>Parsed value.</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>Zero if successful, otherwise a negative MPR error code.</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Evolving.</dd></dl>
+  </div>
+</div>
 <a name="mpr_8h_1a6f0672f4d59870af9b7ba192c5ab9384"></a>
 <div class="api">
   <div class="prototype">
@@ -10568,6 +10606,25 @@ This call will return the mime type from a limited internal set of mime types fo
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Returns an <a class="ref" href="#struct_mpr_file">MprFile</a> object to use in other file operations.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
+  </div>
+</div>
+<a name="mpr_8h_1a558bce41a1fb06d886c285a6821eb252"></a>
+<div class="api">
+  <div class="prototype">
+    struct MprFile *
+    mprOpenLogFile
+(cchar *path, int mode)
+  </div>
+  <div class="apiDetail">
+<p>Open a log file, refusing a path that is a symbolic link, a hard link or not a regular file.</p>
+    <dl><dt><b>Description</b>:</dt><dd>Use for any log opened with privilege in a directory a less privileged account may write. O_TRUNC is applied only after the file is verified. A new file is created with mode 0600.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">path</td><td>Log filename.</td></tr>
+    <tr><td class="param">mode</td><td>Open flags (O_CREAT, O_WRONLY, O_APPEND, O_TRUNC, ...).</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>The open file, or null with errno set (EMLINK when the path names a link or a non-regular file).</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Evolving.</dd></dl>
   </div>
 </div>
 <a name="mpr_8h_1adbc113c2a4d14de7a12114eda5b1e733"></a>
@@ -11780,7 +11837,7 @@ Returns a joined (normalized) path. If path is absolute, then return path. If pa
   <div class="apiDetail">
 <p>Restart the application.</p>
     <dl><dt><b>Description</b>:</dt><dd>This call immediately restarts the application. The standard input, output and error I/O channels are preserved. All other open file descriptors are closed. If the application cannot be executed, the process exits rather than returning. The application restarts with the current user and group, so one that has dropped privileges cannot reacquire them. To run terminators first, use mprShutdown with MPR_EXIT_RESTART. <br/><br/>
-If the application is started via a monitoring launch daemon such as launchd or appman, the application should not use this API, but rather defer to the launch daemon to restart the application. In that case, the application should simply do a shutdown via <a class="ref" href="#mpr_8h_1a2836549ee05ea1901a64a26e51f8ed86">mprShutdown</a> and/or <a class="ref" href="#mpr_8h_1a4f36e049582f33f7384fd5648db77a2a">mprDestroy</a></dd></dl>
+If the application is started via a monitoring launch daemon such as launchd or watchdog, the application should not use this API, but rather defer to the launch daemon to restart the application. In that case, the application should simply do a shutdown via <a class="ref" href="#mpr_8h_1a2836549ee05ea1901a64a26e51f8ed86">mprShutdown</a> and/or <a class="ref" href="#mpr_8h_1a4f36e049582f33f7384fd5648db77a2a">mprDestroy</a></dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
   </div>
 </div>
@@ -11844,7 +11901,7 @@ and waits for its completion
     <tr><td class="param">out</td><td>Reference to a string to receive the stdout from the command.</td></tr>
     <tr><td class="param">err</td><td>Reference to a string to receive the stderr from the command.</td></tr>
     <tr><td class="param">timeout</td><td>Time in milliseconds to wait for the command to complete and exit.</td></tr>
-    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin MPR_CMD_OUT Capture stdout MPR_CMD_ERR Capture stderr MPR_CMD_EXACT_ENV Use the exact environment supplied. Don&apos;t inherit and blend with existing environment. MPR_CMD_ALLOW_SHELL Allow extensionless .cmd/.bat fallback through cmd.exe on Windows.</td></tr>
+    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. On Windows the command runs in a job object: mprStopCmd terminates every process in it, and so does the command&apos;s exit. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin MPR_CMD_OUT Capture stdout MPR_CMD_ERR Capture stderr MPR_CMD_EXACT_ENV Use the exact environment supplied. Don&apos;t inherit and blend with existing environment. MPR_CMD_ALLOW_SHELL Allow extensionless .cmd/.bat fallback through cmd.exe on Windows.</td></tr>
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Command exit status, or negative MPR error code.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
@@ -11872,7 +11929,7 @@ and waits for its completion
     <tr><td class="param">out</td><td>Reference to a string to receive the stdout from the command.</td></tr>
     <tr><td class="param">err</td><td>Reference to a string to receive the stderr from the command.</td></tr>
     <tr><td class="param">timeout</td><td>Time in milliseconds to wait for the command to complete and exit.</td></tr>
-    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin MPR_CMD_OUT Capture stdout MPR_CMD_ERR Capture stderr.</td></tr>
+    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. On Windows the command runs in a job object: mprStopCmd terminates every process in it, and so does the command&apos;s exit. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin MPR_CMD_OUT Capture stdout MPR_CMD_ERR Capture stderr.</td></tr>
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Zero if successful. Otherwise a negative MPR error code.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
@@ -12176,6 +12233,7 @@ Application event code that is running off a dispatcher should never call mprSer
   </div>
   <div class="apiDetail">
 <p>Set the cache resource limits.</p>
+    <dl><dt><b>Description</b>:</dt><dd>The key and memory limits are enforced as each item is written: a write that takes the cache over a limit evicts the least recently accessed items, expired items first, until it is within the limit again. The item just written is kept even if it alone exceeds the memory limit.</dd></dl>
     <dl><dt>Parameters:</dt><dd>
     <table class="parameters" title="Parameters">
     <tr><td class="param">cache</td><td>The cache instance object returned from <a class="ref" href="#mpr_8h_1a723be1009e7b9cd130cc53f2f3545e94">mprCreateCache</a></td></tr>
@@ -13146,9 +13204,10 @@ This will cause the worker pool to pre-create at least this many threads
   </div>
   <div class="apiDetail">
 <p>Set the SSL Engine to use.</p>
+    <dl><dt><b>Description</b>:</dt><dd>This call is ignored if the ssl instance is null.</dd></dl>
     <dl><dt>Parameters:</dt><dd>
     <table class="parameters" title="Parameters">
-    <tr><td class="param">ssl</td><td>SSL instance returned from <a class="ref" href="#mpr_8h_1af8c1ae4171f8591e9ca89eb02aeedaa8">mprCreateSsl</a></td></tr>
+    <tr><td class="param">ssl</td><td>SSL instance returned from <a class="ref" href="#mpr_8h_1af8c1ae4171f8591e9ca89eb02aeedaa8">mprCreateSsl</a>. May be null.</td></tr>
     <tr><td class="param">device</td><td>Engine name.</td></tr>
     </table></dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
@@ -13300,7 +13359,7 @@ This will cause the worker pool to pre-create at least this many threads
   </div>
   <div class="apiDetail">
 <p>Control how far down the certificate chain the revocation list is applied.</p>
-    <dl><dt><b>Description</b>:</dt><dd>When enabled (the default), every certificate in the peer&apos;s chain is checked against the revocation list, so a certificate issued by a revoked intermediate is rejected. This requires a revocation list to be available for each certificate authority in the chain. When disabled, only the peer (leaf) certificate is checked. Has no effect unless a revocation list is defined via <a class="ref" href="#mpr_8h_1a0fe151c86620dc1eec03e0f35082e075">mprSetSslRevoke</a>. OpenSSL only. MbedTLS always checks the full chain.</dd></dl>
+    <dl><dt><b>Description</b>:</dt><dd>When enabled (the default), every certificate in the peer&apos;s chain is checked against the revocation list, so a certificate issued by a revoked intermediate is rejected. This requires a revocation list to be available for each certificate authority in the chain. When disabled, only the peer (leaf) certificate is checked. Has no effect unless a revocation list is defined via <a class="ref" href="#mpr_8h_1a0fe151c86620dc1eec03e0f35082e075">mprSetSslRevoke</a>. Both providers honour it: with a list configured, a certificate whose issuer has no list is refused rather than accepted with its revocation status unknown, for the peer certificate always and for every certificate in the chain when this is enabled.</dd></dl>
     <dl><dt>Parameters:</dt><dd>
     <table class="parameters" title="Parameters">
     <tr><td class="param">ssl</td><td>SSL instance returned from <a class="ref" href="#mpr_8h_1af8c1ae4171f8591e9ca89eb02aeedaa8">mprCreateSsl</a></td></tr>
@@ -13404,7 +13463,7 @@ This will cause the worker pool to pre-create at least this many threads
     <table class="parameters" title="Parameters">
     <tr><td class="param">exitStrategy</td><td>Shutdown policy. If the MPR_EXIT_ABORT flag is specified, the application will immediately call exit() and will terminate without waiting for current requests to complete. This is not recommended for normal operation as data may be lost. <br/><br/>
  If MPR_EXIT_SAFE is defined, the shutdown will be cancelled if all requests do not complete before the exit timeout defined via <a class="ref" href="#mpr_8h_1a278ee775a1c2e956d09a4683e778caea">mprSetExitTimeout</a> expires. <br/><br/>
- Define the MPR_EXIT_RESTART flag for the application to automatically restart after exiting. Do not use this option if the application is using a watchdog/angel process to automatically restart the application (such as appman by appweb).</td></tr>
+ Define the MPR_EXIT_RESTART flag for the application to automatically restart after exiting. Do not use this option if the application is using a watchdog/angel process to automatically restart the application (such as watchdog by appweb).</td></tr>
     <tr><td class="param">status</td><td>Proposed exit status to use when the application exits. See <a class="ref" href="#mpr_8h_1a6dcbec55f8e4ba71d582bf0308ee7acd">mprGetExitStatus</a></td></tr>
     <tr><td class="param">timeout</td><td>Exit timeout in milliseconds to wait for current requests to complete. If set to -1, for the default exit timeout.</td></tr>
     </table></dd></dl>
@@ -13658,7 +13717,7 @@ This starts the command but does not wait for its completion. Once started, mprW
     <tr><td class="param">argc</td><td>Count of arguments in argv.</td></tr>
     <tr><td class="param">argv</td><td>Command arguments array.</td></tr>
     <tr><td class="param">envp</td><td>Array of environment strings. Each environment string should be of the form: &quot;KEY=VALUE&quot;. The array must be null terminated.</td></tr>
-    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin.</td></tr>
+    <tr><td class="param">flags</td><td>Flags to modify execution. Valid flags are: MPR_CMD_NEW_SESSION Create a new session on Unix. The command leads its own process group, and mprStopCmd signals the whole group. On Windows the command runs in a job object: mprStopCmd terminates every process in it, and so does the command&apos;s exit. MPR_CMD_SHOW Show the commands window on Windows MPR_CMD_IN Connect to stdin.</td></tr>
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Zero if successful. Otherwise a negative MPR error code.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
@@ -14264,11 +14323,11 @@ The command is immediately killed
   </div>
   <div class="apiDetail">
 <p>Require verification of peer certificates.</p>
-    <dl><dt><b>Description</b>:</dt><dd>Peer verification controls whether a peer certificate is requested and required. Servers default to none and clients to required. Whether the certificate must chain to a trusted issuer is controlled separately by <a class="ref" href="#mpr_8h_1aa94da504a06310268bed77f129201803">mprVerifySslIssuer</a></dd></dl>
+    <dl><dt><b>Description</b>:</dt><dd>Peer verification controls whether a peer certificate is requested and required. Servers default to none and clients to require. Whether the certificate must chain to a trusted issuer is controlled separately by <a class="ref" href="#mpr_8h_1aa94da504a06310268bed77f129201803">mprVerifySslIssuer</a></dd></dl>
     <dl><dt>Parameters:</dt><dd>
     <table class="parameters" title="Parameters">
     <tr><td class="param">ssl</td><td>SSL instance returned from <a class="ref" href="#mpr_8h_1af8c1ae4171f8591e9ca89eb02aeedaa8">mprCreateSsl</a></td></tr>
-    <tr><td class="param">mode</td><td>Set to none, optional or required.</td></tr>
+    <tr><td class="param">mode</td><td>Set to none, optional or require. Any other value requires a certificate.</td></tr>
     </table></dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Evolving.</dd></dl>
   </div>

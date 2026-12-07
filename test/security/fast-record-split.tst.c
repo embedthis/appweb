@@ -69,6 +69,7 @@ static FastRequest *createRequest(HttpQueue **qp)
     HttpStream *stream;
     HttpQueue  *q;
     FastApp    *app;
+    FastRequest *req;
 
     net = httpCreateNet(0, httpCreateEndpoint("127.0.0.1", 0, 0), 1, 0);
     net->ip = sclone("127.0.0.1");
@@ -78,14 +79,15 @@ static FastRequest *createRequest(HttpQueue **qp)
     stream->rx->route = httpCreateRoute(0);
     stream->rx->uri = sclone("/split-test");
     stream->state = HTTP_STATE_RUNNING;
-    app = mprAllocStruct(FastApp);
-    app->fast = mprAllocStruct(Fast);
-    app->trace = stream->trace;
+    app = allocFastApp(mprAllocStruct(Fast), stream);
 
     q = httpCreateQueue(net, stream, HTTP->fastHandler, HTTP_QUEUE_TX, 0);
-    q->queueData = allocFastRequest(app, stream, 0);
+    req = allocFastRequest(app->fast, stream);
+    req->app = app;
+    attachFastRequest(req, 0);
+    q->queueData = req;
     *qp = q;
-    return q->queueData;
+    return req;
 }
 
 static void testParams(void)
@@ -120,7 +122,7 @@ static void testParams(void)
         name = snclone(mprGetBufStart(stream), nlen);
         value = snclone(mprGetBufStart(stream) + nlen, vlen);
         mprAdjustBufStart(stream, nlen + vlen);
-        if (smatch(name, sjoin(req->stream->rx->route->envPrefix, "big", NULL))) {
+        if (smatch(name, sjoin(req->stream->rx->route->envPrefix, "BIG", NULL))) {
             ttrue(smatch(value, big), "big param value intact");
             found++;
         }

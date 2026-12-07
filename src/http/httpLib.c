@@ -104,6 +104,7 @@ static void manageHttp(Http *http, int flags);
 static bool privilegesRecoverable(uid_t uid, gid_t gid);
 #endif
 static void terminateHttp(int state, int how, int status);
+static MprTicks getNetIdleStart(HttpNet *net);
 static void updateCurrentDate(void);
 
 /*********************************** Code *************************************/
@@ -183,7 +184,7 @@ PUBLIC Http *httpCreate(int flags)
         http->routeConditions = mprCreateHash(-1, MPR_HASH_STATIC_VALUES | MPR_HASH_STABLE);
         http->routeUpdates = mprCreateHash(-1, MPR_HASH_STATIC_VALUES | MPR_HASH_STABLE);
         http->sessionCache = mprCreateCache(MPR_CACHE_SHARED | MPR_HASH_STABLE);
-        http->addresses = mprCreateHash(-1, MPR_HASH_STABLE);
+        http->addresses = mprCreateHash(-1, 0);
         http->defenses = mprCreateHash(-1, MPR_HASH_STABLE);
         http->remedies = mprCreateHash(-1, MPR_HASH_CASELESS | MPR_HASH_STATIC_VALUES | MPR_HASH_STABLE);
 #if ME_HTTP_UPLOAD
@@ -512,6 +513,7 @@ PUBLIC void httpInitLimits(HttpLimits *limits, bool serverSide)
     limits->processMax = ME_MAX_PROCESSES;
     limits->requestsPerClientMax = ME_MAX_REQUESTS_PER_CLIENT;
     limits->sessionMax = ME_MAX_SESSIONS;
+    limits->sessionsPerUserMax = ME_MAX_SESSIONS_PER_USER;
     limits->uriSize = ME_MAX_URI;
 
     limits->inactivityTimeout = ME_MAX_INACTIVITY_DURATION;
@@ -663,6 +665,7 @@ static void httpTimer(Http *http, MprEvent *event)
     HttpLimits *limits;
     MprModule  *module;
     int        next, active, abort, nextConn;
+    bool       parseExpired;
 
     active = 0;
 
@@ -678,15 +681,19 @@ static void httpTimer(Http *http, MprEvent *event)
         /*
            Check for any inactive streams or expired requests (inactivityTimeout and requestTimeout)
          */
+        parseExpired = 0;
         for (active = 0, nextConn = 0; (stream = mprGetNextItem(net->streams, &nextConn)) != 0; active++) {
             if (!mprGetDebugMode()) {
                 limits = stream->limits;
                 abort = mprIsStopping();
-                if (httpServerStream(stream) &&
-                    (HTTP_STATE_CONNECTED < stream->state && stream->state < HTTP_STATE_PARSED) &&
-                    (http->now - stream->started) > limits->requestParseTimeout) {
+                if (httpServerStream(stream) && stream->parseStarted && stream->state < HTTP_STATE_PARSED &&
+                    (http->now - stream->parseStarted) > limits->requestParseTimeout) {
                     stream->timeout = HTTP_PARSE_TIMEOUT;
                     abort = 1;
+#if ME_HTTP_HTTP2
+                    //  An HTTP/2 connection inside a header block can process no other frame until the block ends
+                    parseExpired = parseExpired || net->headerStreamID != 0;
+#endif
                 } else if ((http->now - stream->lastActivity) > limits->inactivityTimeout) {
                     stream->timeout = HTTP_INACTIVITY_TIMEOUT;
                     abort = 1;
@@ -713,8 +720,13 @@ static void httpTimer(Http *http, MprEvent *event)
                 }
             }
         }
-        if ((http->now - net->lastActivity) > net->limits->inactivityTimeout) {
-            if (!mprGetDebugMode()) {
+        if (!mprGetDebugMode()) {
+            //  Close a connection stalled inside an HTTP/2 header block or that has not yet identified its protocol
+            if (parseExpired || (net->protocol < 0 && httpIsServer(net) &&
+                (http->now - net->started) > net->limits->requestParseTimeout)) {
+                net->timeout = HTTP_PARSE_TIMEOUT;
+                httpNetTimeout(net);
+            } else if ((http->now - getNetIdleStart(net)) > net->limits->inactivityTimeout) {
                 net->timeout = HTTP_INACTIVITY_TIMEOUT;
                 httpNetTimeout(net);
             }
@@ -763,6 +775,21 @@ static void httpTimer(Http *http, MprEvent *event)
     } else {
         mprGC(MPR_GC_NO_BLOCK);
     }
+}
+
+
+/*
+    Time from which a connection is idle. PING and SETTINGS frames from the peer must not keep an HTTP/2 connection with
+    no streams open, so it is idle from the last stream activity rather than the last I/O.
+ */
+static MprTicks getNetIdleStart(HttpNet *net)
+{
+#if ME_HTTP_HTTP2
+    if (net->protocol >= 2 && mprGetListLength(net->streams) == 0) {
+        return net->lastStreamActivity;
+    }
+#endif
+    return net->lastActivity;
 }
 
 
@@ -872,7 +899,7 @@ PUBLIC void httpSetSoftware(cchar *software)
 
 PUBLIC void httpSetProxy(cchar *host, int port)
 {
-    HTTP->proxyHost = sclone(host);
+    HTTP->proxyHost = (host && *host) ? sclone(host) : 0;
     HTTP->proxyPort = port;
 }
 
@@ -976,16 +1003,10 @@ PUBLIC bool httpConfigure(HttpConfigureProc proc, void *data, MprTicks timeout)
 
 #if ME_UNIX_LIKE
 /*
-    Test whether the process can climb back to root after the privilege drop.
-
-    A drop that can be undone is not a drop: if setuid() left the saved-set-uid at 0, any later code
-    execution in the server regains full privilege. The test must not itself do the climbing, because
-    calling setuid(0) here would leave the process root for the rest of its life.
-
-    Where the platform can answer without acting, ask it: getresuid/getresgid read the saved-set ids
-    directly. Elsewhere (macOS has no equivalent), do the climbing in a forked child that reports its
-    verdict through its exit status and dies. The child touches nothing but setuid/setgid/_exit, all
-    async-signal-safe, and any privilege it regains dies with it.
+    Test whether the process can climb back to root after the privilege drop. A drop that can be undone is not a drop.
+    Where the platform can answer without acting (getresuid/getresgid), ask it. Elsewhere, try in a forked child that
+    reports through its exit status and dies. The child uses only async-signal-safe calls and any privilege it regains
+    dies with it.
  */
 static bool privilegesRecoverable(uid_t uid, gid_t gid)
 {
@@ -1002,10 +1023,7 @@ static bool privilegesRecoverable(uid_t uid, gid_t gid)
         int   status;
 
         if ((pid = fork()) < 0) {
-            /*
-                Cannot determine it. Report recoverable: refusing to start beats asserting a drop
-                that was never verified.
-             */
+            // Cannot determine it. Report recoverable: refuse to start rather than assert an unverified drop
             mprLog("critical http", 0, "Cannot fork to verify the privilege drop, errno: %d", errno);
             return 1;
         }
@@ -1026,20 +1044,25 @@ static bool privilegesRecoverable(uid_t uid, gid_t gid)
 
 #if ME_UNIX_LIKE
 /*
-    Change log ownership through its descriptor when available; never follow symlinks.
+    Change log ownership through its held descriptor, and only for a single-link regular file.
  */
 static void chownLog(Http *http, cchar *path, MprFile *file)
 {
-    int rc;
+    struct stat sbuf;
+    int         rc;
 
     if (!path || smatch(path, "stdout") || smatch(path, "stderr") || smatch(path, "-")) {
         return;
     }
-    if (file && file->fd >= 0 && file != MPR->stdOutput && file != MPR->stdError) {
-        rc = fchown(file->fd, http->uid, http->gid);
-    } else {
-        rc = lchown(path, http->uid, http->gid);
+    //  Only a held, single-link regular file: a path-based chown would also follow a planted hard link
+    if (!file || file->fd < 0 || file == MPR->stdOutput || file == MPR->stdError) {
+        return;
     }
+    if (fstat(file->fd, &sbuf) < 0 || !S_ISREG(sbuf.st_mode) || sbuf.st_nlink != 1) {
+        mprLog("critical http", 0, "Not changing ownership on %s: not a single-link regular file", path);
+        return;
+    }
+    rc = fchown(file->fd, http->uid, http->gid);
     if (rc < 0) {
         mprLog("critical http", 0, "Cannot change ownership on %s", path);
     }
@@ -1468,17 +1491,16 @@ static void startAction(HttpQueue *q)
 
     stream = q->stream;
 
-    /*
-        Do not dispatch into application code for a failed request. The pipeline swaps in the
-        passHandler only when the pipeline is created, so an error raised while parsing a streamed or
-        uploaded body arrives after the handler has been chosen. An action that ran anyway could set a
-        success status over the refusal.
-     */
+    // Do not run the action for a failed request: an error may arrive after the handler was chosen
     if (stream->error) {
         return;
     }
+    // A route-bound action runs only through its route, otherwise look up the global actions
     name = stream->rx->pathInfo;
-    if ((action = mprLookupKey(stream->tx->handler->stageData, name)) == 0) {
+    if ((action = stream->rx->route->action) == 0) {
+        action = mprLookupKey(stream->tx->handler->stageData, name);
+    }
+    if (action == 0) {
         httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot find action: %s", name);
     } else {
         (*action)(stream);
@@ -1632,6 +1654,7 @@ PUBLIC HttpAuth *httpCreateInheritedAuth(HttpAuth *parent)
 static void manageAuth(HttpAuth *auth, int flags)
 {
     if (flags & MPR_MANAGE_MARK) {
+        mprMark(auth->parent);
         mprMark(auth->cipher);
         mprMark(auth->realm);
         mprMark(auth->allow);
@@ -1647,6 +1670,7 @@ static void manageAuth(HttpAuth *auth, int flags)
         mprMark(auth->qop);
         mprMark(auth->type);
         mprMark(auth->store);
+        mprMark(auth->formRoutes);
     }
 }
 
@@ -1723,10 +1747,7 @@ PUBLIC bool httpAuthenticate(HttpStream *stream)
             authId = httpGetSessionVar(stream, HTTP_SESSION_AUTHID, 0);
             required = auth->type ? auth->type->name : "";
 
-            /*
-                A session records the protocol that established it. Without this test, a session created by
-                one protocol would satisfy a route requiring another.
-             */
+            // A session satisfies only a route requiring the protocol that established it
             if (username && !smatch(authType, required)) {
                 httpLogStream(stream, "auth.login.error", "error",
                               "msg:Session authentication type does not match the route, session:%s, required:%s",
@@ -1939,7 +1960,7 @@ PUBLIC bool httpLogin(HttpStream *stream, cchar *username, cchar *password)
         return 0;
     }
     if (authSessionsEnabled(auth)) {
-        if (httpCreateSession(stream) == 0) {
+        if (httpCreateUserSession(stream, username) == 0) {
             /* Too many sessions */
             return 0;
         }
@@ -1982,10 +2003,29 @@ PUBLIC void httpSetAuthVerify(HttpAuth *auth, HttpVerifyUser verifyUser)
 }
 
 
+/*
+    Share the enclosing route's current address controls with the form login routes so a later Allow, Deny or
+    Order applies to them too. The lists are shared, not re-added, to avoid mutating an inherited hash.
+ */
+static void syncFormRoutes(HttpAuth *auth)
+{
+    HttpRoute *route;
+    int       next;
+
+    for (ITERATE_ITEMS(auth->formRoutes, route, next)) {
+        route->auth->allow = auth->allow;
+        route->auth->deny = auth->deny;
+        route->auth->flags = (route->auth->flags & ~(HTTP_ALLOW_DENY | HTTP_DENY_ALLOW)) |
+                             (auth->flags & (HTTP_ALLOW_DENY | HTTP_DENY_ALLOW));
+    }
+}
+
+
 PUBLIC void httpSetAuthAllow(HttpAuth *auth, cchar *allow)
 {
     GRADUATE_HASH(auth, allow);
     mprAddKey(auth->allow, sclone(allow), auth);
+    syncFormRoutes(auth);
 }
 
 
@@ -2043,8 +2083,10 @@ static void logoutServiceProc(HttpStream *stream)
 
 static HttpRoute *createLoginRoute(HttpRoute *route, cchar *pattern, HttpAction action)
 {
-    bool secure;
+    HttpRoute *parent;
+    bool      secure;
 
+    parent = route;
     secure = 0;
     if (sstarts(pattern, "https:///")) {
         pattern = &pattern[8];
@@ -2052,14 +2094,23 @@ static HttpRoute *createLoginRoute(HttpRoute *route, cchar *pattern, HttpAction 
     } else if (sstarts(pattern, "http:///")) {
         pattern = &pattern[7];
     }
-    if ((route = httpCreateInheritedRoute(route)) != 0) {
+    if ((route = httpCreateInheritedRoute(parent)) != 0) {
+        /*
+            Give the login route its own condition list and record it so later access controls reach it too.
+            It is not counted as a nested route for the ordering check.
+         */
+        route->conditions = parent->conditions ? mprCloneList(parent->conditions) : mprCreateList(-1, 0);
+        if (!parent->auth->formRoutes) {
+            parent->auth->formRoutes = mprCreateList(-1, 0);
+        }
+        mprAddItem(parent->auth->formRoutes, route);
         httpSetRoutePattern(route, sjoin("^", pattern, "$", NULL), 0);
         if (secure) {
             httpAddRouteCondition(route, "secure", "https://", HTTP_ROUTE_REDIRECT);
         }
         if (action) {
             route->handler = route->http->actionHandler;
-            httpDefineAction(pattern, action);
+            route->action = action;
         }
         httpFinalizeRoute(route);
     }
@@ -2132,17 +2183,18 @@ PUBLIC void httpSetAuthDeny(HttpAuth *auth, cchar *client)
 {
     GRADUATE_HASH(auth, deny);
     mprAddKey(auth->deny, sclone(client), auth);
+    syncFormRoutes(auth);
 }
 
 
 /*
-    Clear the two order bits and set the one requested. Must not clear the other flags: that would
-    silently discard HTTP_AUTH_NO_SESSION and HTTP_AUTH_REQUIRED.
+    Clear the two order bits and set the one requested, preserving the other flags.
  */
 PUBLIC void httpSetAuthOrder(HttpAuth *auth, int order)
 {
     auth->flags &= ~(HTTP_ALLOW_DENY | HTTP_DENY_ALLOW);
     auth->flags |= (order & (HTTP_ALLOW_DENY | HTTP_DENY_ALLOW));
+    syncFormRoutes(auth);
 }
 
 
@@ -2154,7 +2206,10 @@ PUBLIC void httpSetAuthPermittedUsers(HttpAuth *auth, cchar *users)
 {
     char *user, *tok;
 
-    GRADUATE_HASH(auth, permittedUsers);
+    if (!auth->permittedUsers || (auth->parent && auth->permittedUsers == auth->parent->permittedUsers)) {
+        // A route's users replace the inherited set, but accumulate across directives on one route
+        auth->permittedUsers = mprCreateHash(0, MPR_HASH_STABLE);
+    }
     for (user = stok(sclone(users), " \t,", &tok); user; user = stok(NULL, " \t,", &tok)) {
         if (smatch(user, "*")) {
             auth->permittedUsers = 0;
@@ -2205,10 +2260,7 @@ PUBLIC int httpCheckAuthorization(HttpRoute *route)
             bad += checkRouteAuthorization(rp);
         }
     }
-    /*
-        The caller's route may not have been added to its host yet. The directive parser finalizes the
-        top level route after parsing, not during.
-     */
+    // The caller's route may not be in its host yet
     if (route && (!route->host || mprLookupItem(route->host->routes, route) < 0)) {
         bad += checkRouteAuthorization(route);
     }
@@ -2286,10 +2338,7 @@ PUBLIC int httpSetAuthStore(HttpAuth *auth, cchar *store)
 PUBLIC int httpSetAuthType(HttpAuth *auth, cchar *type, cchar *details)
 {
     if (type == 0 || *type == '\0' || smatch(type, "none")) {
-        /*
-            Discard inherited requirements when authentication is disabled. Later requirements are checked by
-            httpCheckAuthorization.
-         */
+        // Discard inherited requirements when authentication is disabled
         auth->type = 0;
         auth->flags &= ~HTTP_AUTH_REQUIRED;
         auth->abilities = 0;
@@ -2323,18 +2372,39 @@ PUBLIC HttpAuthType *httpLookupAuthType(cchar *type)
 
 
 /*
-    Verify a configured hash to reduce username timing differences; ignore the result.
+    Return the Blowfish rounds of a stored hash, or zero if it is not a Blowfish hash.
  */
-static void spendPasswordCheck(HttpAuth *auth, cchar *username, cchar *password)
+static int getHashRounds(cchar *hash)
+{
+    if (!hash || sncmp(hash, "BF", 2) != 0 || !isdigit((uchar) hash[2]) || hash[3] != ':') {
+        return 0;
+    }
+    return (int) stoi(&hash[4]);
+}
+
+
+/*
+    Charge every password check the cost of the realm's most expensive Blowfish hash, less the rounds already
+    spent, so timing does not reveal whether the user exists. The result is ignored.
+ */
+static void spendPasswordCheck(HttpAuth *auth, cchar *username, cchar *password, int spent)
 {
     HttpUser *user;
     MprKey   *kp;
+    cchar    *costliest, *rest;
+    int      rounds, max;
 
+    costliest = 0;
+    max = 0;
     for (ITERATE_KEY_DATA(auth->userCache, kp, user)) {
-        if (user->password && sncmp(user->password, "BF", 2) == 0) {
-            mprCheckPassword(sfmt("%s:%s:%s", username, auth->realm, password), user->password);
-            return;
+        if ((rounds = getHashRounds(user->password)) > max) {
+            max = rounds;
+            costliest = user->password;
         }
+    }
+    if (costliest && max > spent && (rest = schr(&costliest[4], ':')) != 0) {
+        mprCheckPassword(sfmt("%s:%s:%s", username, auth->realm, password),
+                         sfmt("%.4s%d%s", costliest, max - spent, rest));
     }
 }
 
@@ -2355,7 +2425,7 @@ static bool configVerifyUser(HttpStream *stream, cchar *username, cchar *passwor
     if (!stream->user && (stream->user = mprLookupKey(auth->userCache, username)) == 0) {
         httpLogStream(stream, "auth.login.error", "error", "msg: Unknown user, username:%s", username);
         if (password) {
-            spendPasswordCheck(auth, username, password);
+            spendPasswordCheck(auth, username, password, 0);
         }
         return 0;
     }
@@ -2376,6 +2446,9 @@ static bool configVerifyUser(HttpStream *stream, cchar *username, cchar *passwor
                 stream->encoded = 1;
             }
             success = smatchsec(password, requiredPassword);
+        }
+        if (!rx->passwordDigest) {
+            spendPasswordCheck(auth, username, password, getHashRounds(requiredPassword));
         }
         if (success) {
             httpLogStream(stream, "auth.login.authenticated", "context", "msg:User authenticated, username:%s",
@@ -2404,17 +2477,44 @@ static void formLogin(HttpStream *stream)
 }
 
 
+/*
+    Test the query itself for credential fields as request params merge the query and body.
+ */
+static bool queryHasCredentials(HttpRx *rx)
+{
+    MprJson *json;
+    cchar   *query;
+    char    *keyword, *name, *tok;
+
+    if ((query = rx->parsedUri ? rx->parsedUri->query : 0) == 0) {
+        return 0;
+    }
+    if (sncmp(query, "_encoded_json_=", 15) == 0) {
+        json = mprParseJson(mprUriDecode(&query[15]));
+        return json && (mprReadJsonObj(json, "username") || mprReadJsonObj(json, "password"));
+    }
+    for (keyword = stok(sclone(query), "&", &tok); keyword; keyword = stok(0, "&", &tok)) {
+        name = mprUriDecode(ssplit(keyword, "=", NULL));
+        if (smatch(name, "username") || smatch(name, "password")) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 PUBLIC int formParse(HttpStream *stream, cchar **username, cchar **password)
 {
     HttpRx *rx;
 
     rx = stream->rx;
-    if (!(rx->flags & HTTP_POST) || !(rx->form || rx->json)) {
+    if (!(rx->flags & HTTP_POST) || !(rx->form || rx->json) || queryHasCredentials(rx)) {
         /* Credentials in a URL reach logs, history and Referer headers, and cannot be protected by XSRF */
         return MPR_ERR_BAD_FORMAT;
     }
     *username = httpGetParam(stream, "username", 0);
     *password = httpGetParam(stream, "password", 0);
+    stream->encoded = 0;
     if (username && *username == 0) {
         return MPR_ERR_BAD_FORMAT;
     }
@@ -2554,12 +2654,14 @@ static bool fieldsAreUncached(char *fields);
 static bool isStorableCacheControl(cchar *value);
 static bool isStorableResponse(HttpStream *stream);
 static bool isUncachedHeader(cchar *key);
+static cchar *acceptedEncodings(cchar *acceptEncoding);
 static char *makeCacheKey(HttpStream *stream);
 static cchar *makeCacheEtag(cchar *key, MprTime modified);
 static void manageHttpCache(HttpCache *cache, int flags);
 static int matchCacheFilter(HttpStream *stream, HttpRoute *route, int dir);
 static int matchCacheHandler(HttpStream *stream, HttpRoute *route, int dir);
 static void outgoingCacheFilterService(HttpQueue *q);
+static void setCachedLength(HttpStream *stream, ssize length);
 static void readyCacheHandler(HttpQueue *q);
 static void saveCachedResponse(HttpStream *stream);
 static cchar *setHeadersFromCache(HttpStream *stream, cchar *content);
@@ -2672,11 +2774,27 @@ static void readyCacheHandler(HttpQueue *q)
 
     if (tx->cachedContent) {
         if ((data = setHeadersFromCache(stream, tx->cachedContent)) != 0 && tx->status != HTTP_CODE_NOT_MODIFIED) {
-            tx->length = slen(data);
+            setCachedLength(stream, slen(data));
             httpWriteString(q, data);
         }
     }
     httpFinalize(stream);
+}
+
+
+/*
+    A replayed body is the complete representation. Give the range filter the representation length and let the
+    pipeline decide the framing, as the filter may send only part of it.
+ */
+static void setCachedLength(HttpStream *stream, ssize length)
+{
+    HttpTx *tx;
+
+    tx = stream->tx;
+    tx->entityLength = length;
+    if (!tx->outputRanges) {
+        tx->length = length;
+    }
 }
 
 
@@ -2690,9 +2808,8 @@ static int matchCacheFilter(HttpStream *stream, HttpRoute *route, int dir)
 
 
 /*
-    Headers that must never be captured into the shared response cache and replayed to a different
-    client. Hop-by-hop fields describe the connection that carried the response rather than the response
-    itself. Set-Cookie and Location carry per-requester state that the cache key cannot separate.
+    Headers never captured into the shared cache: hop-by-hop fields describe the connection, and Set-Cookie and
+    Location carry per-requester state.
  */
 static bool isUncachedHeader(cchar *key)
 {
@@ -2768,7 +2885,6 @@ static bool isStorableCacheControl(cchar *value)
 
 /*
     Shared caches exclude private, no-store and no-cache responses, unkeyed Vary fields and unverified credentials.
-    Qualified directives may name only fields never stored (RFC 9111).
  */
 static bool isStorableResponse(HttpStream *stream)
 {
@@ -2968,6 +3084,12 @@ static void saveCachedResponse(HttpStream *stream)
 
     buf = tx->cacheBuffer;
     tx->cacheBuffer = 0;
+    // Cache entries are C strings: terminate a full buffer and skip bodies with embedded NULs
+    mprAddNullToBuf(buf);
+    if (slen(mprGetBufStart(buf)) != mprGetBufLength(buf)) {
+        httpLogStream(stream, "cache.binary", "context", "msg:Response contains NUL bytes, not cached");
+        return;
+    }
     /*
         Truncate modified time to get a 1 sec resolution. This is the resolution for If-Modified headers.
      */
@@ -2995,6 +3117,7 @@ PUBLIC ssize httpWriteCached(HttpStream *stream)
     httpSetHeader(stream, "ETag", "\"%s\"", makeCacheEtag(cacheKey, modified));
     httpSetHeaderString(stream, "Last-Modified", mprFormatUniversalTime(MPR_HTTP_DATE, modified));
     stream->tx->cacheBuffer = 0;
+    setCachedLength(stream, slen(data));
     httpWriteString(stream->writeq, data);
     httpFinalizeOutput(stream);
     return slen(data);
@@ -3085,15 +3208,24 @@ PUBLIC void httpAddCache(HttpRoute *route, cchar *methods, cchar *uris, cchar *e
         mprAddKey(cache->extensions, "xml", cache);
         mprAddKey(cache->extensions, "woff", cache);
     }
+    // Only safe methods are cached unless the configuration names the method (RFC 9111 3, 4.4)
+    cache->methods = mprCreateHash(0, MPR_HASH_CASELESS | MPR_HASH_STABLE);
     if (methods) {
-        cache->methods = mprCreateHash(0, MPR_HASH_CASELESS | MPR_HASH_STABLE);
         for (item = stok(sclone(methods), " \t,", &tok); item; item = stok(0, " \t,", &tok)) {
-            if (smatch(item, "*")) {
-                methods = 0;
-            } else {
-                mprAddKey(cache->methods, item, cache);
+            if (smatch(item, "*") || !(scaselessmatch(item, "GET") || scaselessmatch(item, "HEAD"))) {
+                mprLog("warn http cache", 0, "Route \"%s\" caches responses to %s requests. The request body is "
+                       "not in the cache key, so one requester's response is replayed to later %s requests",
+                       route->pattern, item, item);
             }
+            if (smatch(item, "*")) {
+                cache->methods = 0;
+                break;
+            }
+            mprAddKey(cache->methods, item, cache);
         }
+    } else {
+        mprAddKey(cache->methods, "GET", cache);
+        mprAddKey(cache->methods, "HEAD", cache);
     }
     if (uris) {
         cache->uris = mprCreateHash(0, MPR_HASH_STABLE);
@@ -3145,28 +3277,19 @@ static char *makeCacheKey(HttpStream *stream)
 
     rx = stream->rx;
 
-    /* Include the canonical route host or lower-cased request host in the cache key. */
-    host = (rx->route->canonical && rx->route->canonical->host) ? rx->route->canonical->host :
-           (rx->parsedUri ? rx->parsedUri->host : 0);
+    /* Key on the canonical route host, else the whole lower-cased request host including any port. */
+    host = (rx->route->canonical && rx->route->canonical->host) ? rx->route->canonical->host : rx->hostHeader;
     host = host ? slower(host) : "";
 
-    /*
-        Key on the authenticated user as well as the path, otherwise two users with different privileges
-        requesting the same URL share one entry. An unauthenticated request keys on the path alone, so
-        anonymous content is still shared between callers.
-     */
+    // Key on the authenticated user as well as the path so users do not share an entry
     user = stream->username ? stream->username : "";
 
-    /*
-        Include the method when a cache entry admits multiple methods.
-     */
+    // Include the method when an entry admits multiple methods
     cache = stream->tx->cache;
     method = (!cache->methods || mprGetHashLength(cache->methods) > 1) ? rx->method : "";
 
-    /*
-        Key gzip variants separately from plain responses.
-     */
-    encoding = scontains(rx->acceptEncoding, "gzip") ? "gzip" : "";
+    // Vary by Accept-Encoding so clients receive only representations they can decode
+    encoding = acceptedEncodings(rx->acceptEncoding);
 
     if (cache->flags & HTTP_CACHE_UNIQUE) {
         return sfmt("http::response::%s::%s::%s::%s::%s%s?%s", host, user, method, encoding, rx->route->prefix,
@@ -3175,6 +3298,46 @@ static char *makeCacheKey(HttpStream *stream)
         return sfmt("http::response::%s::%s::%s::%s::%s%s", host, user, method, encoding, rx->route->prefix,
                     rx->pathInfo);
     }
+}
+
+
+/*
+    The codings a client accepts as a sorted, lower-cased, comma separated list so equivalent preferences share an
+    entry. A coding with q=0 is omitted. No codings is the identity key.
+ */
+static cchar *acceptedEncodings(cchar *acceptEncoding)
+{
+    MprList *codings;
+    cchar   *item;
+    char    *coding, *params, *q, *tok;
+    int     next, pos;
+
+    if (!acceptEncoding || *acceptEncoding == '\0') {
+        return "";
+    }
+    codings = mprCreateList(0, 0);
+    for (coding = stok(sclone(acceptEncoding), ",", &tok); coding; coding = stok(NULL, ",", &tok)) {
+        coding = ssplit(coding, ";", &params);
+        coding = slower(strim(coding, " \t", MPR_TRIM_BOTH));
+        if (*coding == '\0' || smatch(coding, "identity")) {
+            continue;
+        }
+        if (params && (q = scontains(params, "q=")) != 0 && atof(q + 2) <= 0.0) {
+            continue;
+        }
+        if (mprLookupStringItem(codings, coding) >= 0) {
+            continue;
+        }
+        pos = 0;
+        for (ITERATE_ITEMS(codings, item, next)) {
+            if (scmp(coding, item) < 0) {
+                break;
+            }
+            pos++;
+        }
+        mprInsertItemAtPos(codings, pos, coding);
+    }
+    return mprListToString(codings, ",");
 }
 
 
@@ -3195,8 +3358,8 @@ static cchar *setHeadersFromCache(HttpStream *stream, cchar *content)
         for (header = stok(headers, "\n", &tok); header; header = stok(NULL, "\n", &tok)) {
             key = ssplit(header, ": ", &value);
             if (smatch(key, "X-Status")) {
-                // A revalidation decided 304 before the cached response was replayed; keep it
-                if (stream->tx->status != HTTP_CODE_NOT_MODIFIED) {
+                // A 304 revalidation or a 206 range decided before the replay keeps its status
+                if (stream->tx->status == HTTP_CODE_OK) {
                     stream->tx->status = (int) stoi(value);
                 }
             } else if (isCachedHeader(stream, key)) {
@@ -3230,6 +3393,7 @@ static cchar *setHeadersFromCache(HttpStream *stream, cchar *content)
 
 /********************************** Forwards **********************************/
 
+static void discardChunkPipelined(HttpStream *stream, HttpPacket *packet);
 static void incomingChunk(HttpQueue *q, HttpPacket *packet);
 static bool needChunking(HttpQueue *q);
 static void outgoingChunkService(HttpQueue *q);
@@ -3303,9 +3467,7 @@ static void incomingChunk(HttpQueue *q, HttpPacket *packet)
     if (rx->chunkState == HTTP_CHUNK_UNCHUNKED) {
         nbytes = min(max(rx->remainingContent, 0), len);
         if (nbytes < len) {
-            /*
-                Discard unsupported pipelined requests and close after this response.
-             */
+            // Discard pipelined requests and close after this response
             httpSplitPacket(packet, nbytes);
             stream->keepAliveCount = 0;
         }
@@ -3385,8 +3547,14 @@ static void incomingChunk(HttpQueue *q, HttpPacket *packet)
                     }
                 }
 
-                //  If not found, put back packet to wait for more data.
+                // If not found, put back the packet to wait for more data, bounding the line as a header is bounded
                 if (cp >= buf->end) {
+                    if (len >= stream->limits->headerSize) {
+                        httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
+                                       "Chunk specification too long. Length %zd vs limit %d", len,
+                                       stream->limits->headerSize);
+                        return;
+                    }
                     httpPutBackPacket(q, packet);
                     return;
                 }
@@ -3415,11 +3583,7 @@ static void incomingChunk(HttpQueue *q, HttpPacket *packet)
                     httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad chunk specification");
                     return;
                 }
-                /*
-                    Reject from the declared size before reading the chunk. This bounds the cumulative body, not
-                    just this chunk: a per-chunk test carries no memory of the chunks already consumed and so
-                    cannot enforce rxBodySize for a body sent as many small chunks.
-                 */
+                // Reject from the declared size before reading, so the cumulative body is bounded, not just this chunk
                 if (stream->limits->rxBodySize != HTTP_UNLIMITED &&
                     chunkSize >= stream->limits->rxBodySize - rx->bytesRead) {
                     httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
@@ -3449,6 +3613,7 @@ static void incomingChunk(HttpQueue *q, HttpPacket *packet)
 
                 if (chunkSize == 0) {
                     rx->chunkState = HTTP_CHUNK_EOF;
+                    discardChunkPipelined(stream, packet);
                     httpAddInputEndPacket(stream, q->nextQ);
                 } else {
                     assert(!rx->eof);
@@ -3472,8 +3637,24 @@ static void incomingChunk(HttpQueue *q, HttpPacket *packet)
 #endif
     }
     if (packet) {
+        if (rx->chunkState == HTTP_CHUNK_EOF) {
+            discardChunkPipelined(stream, packet);
+        }
         // Transfer END packet
         httpPutPacketToNext(q, packet);
+    }
+}
+
+
+/*
+    Pipelining is not supported. Discard bytes that follow the final chunk and close after this response, as the
+    unchunked path does.
+ */
+static void discardChunkPipelined(HttpStream *stream, HttpPacket *packet)
+{
+    if (httpGetPacketLength(packet) > 0) {
+        mprFlushBuf(packet->content);
+        stream->keepAliveCount = 0;
     }
 }
 
@@ -3557,9 +3738,7 @@ static bool needChunking(HttpQueue *q)
     }
     if (tx->length < 0 && tx->chunkSize < 0) {
         if (q->last && q->last->flags & HTTP_PACKET_END) {
-            if (q->count > 0) {
-                tx->length = q->count;
-            }
+            tx->length = q->count;
         } else {
             tx->chunkSize = min(stream->limits->chunkSize, q->max);
         }
@@ -3614,6 +3793,19 @@ static int clientRequest(HttpStream *stream, cchar *method, cchar *uri, cchar *d
 
 /*********************************** Code *************************************/
 /*
+    Get the origin host and port named by a request URI
+ */
+static void getUriOrigin(HttpUri *uri, cchar **host, int *port)
+{
+    Http *http;
+
+    http = HTTP;
+    *host = uri->host ? uri->host : http->defaultClientHost;
+    *port = uri->port ? uri->port : ((uri->secure) ? 443 : http->defaultClientPort);
+}
+
+
+/*
     Get the IP:PORT for a request URI
  */
 PUBLIC void httpGetUriAddress(HttpUri *uri, cchar **ip, int *port)
@@ -3621,16 +3813,11 @@ PUBLIC void httpGetUriAddress(HttpUri *uri, cchar **ip, int *port)
     Http *http;
 
     http = HTTP;
-
-    if (!uri->host) {
-        *ip = (http->proxyHost) ? http->proxyHost : http->defaultClientHost;
-        *port = (http->proxyHost) ? http->proxyPort : uri->port;
+    if (http->proxyHost) {
+        *ip = http->proxyHost;
+        *port = http->proxyPort ? http->proxyPort : ((uri->secure) ? 443 : http->defaultClientPort);
     } else {
-        *ip = (http->proxyHost) ? http->proxyHost : uri->host;
-        *port = (http->proxyHost) ? http->proxyPort : uri->port;
-    }
-    if (*port == 0) {
-        *port = (uri->secure) ? 443 : http->defaultClientPort;
+        getUriOrigin(uri, ip, port);
     }
 }
 
@@ -3752,6 +3939,8 @@ PUBLIC int httpConnect(HttpStream *stream, cchar *method, cchar *url, MprSsl *ss
 static void setDefaultHeaders(HttpStream *stream)
 {
     HttpAuthType *ap;
+    cchar        *host;
+    int          port;
 
     assert(stream);
 
@@ -3760,16 +3949,17 @@ static void setDefaultHeaders(HttpStream *stream)
             stream->authRequested = 1;
         }
     }
+    // Host names the origin, also through a proxy (RFC 9112 3.2). HTTP/2 sends it as :authority
+    getUriOrigin(stream->tx->parsedUri, &host, &port);
+    if (schr(host, ':')) {
+        host = sfmt("[%s]", host);
+    }
+    if (port == ((stream->tx->parsedUri->secure) ? 443 : 80)) {
+        httpAddHeaderString(stream, "Host", host);
+    } else {
+        httpAddHeader(stream, "Host", "%s:%d", host, port);
+    }
     if (stream->net->protocol < 2) {
-        if (stream->port != 80 && stream->port != 443) {
-            if (schr(stream->ip, ':')) {
-                httpAddHeader(stream, "Host", "[%s]:%d", stream->ip, stream->port);
-            } else {
-                httpAddHeader(stream, "Host", "%s:%d", stream->ip, stream->port);
-            }
-        } else {
-            httpAddHeaderString(stream, "Host", stream->ip);
-        }
         if (stream->keepAliveCount > 0) {
             httpSetHeaderString(stream, "Connection", "Keep-Alive");
         } else {
@@ -4208,6 +4398,7 @@ PUBLIC int httpWait(HttpStream *stream, int state, MprTicks timeout)
 
 static void parseAuthRoles(HttpRoute *route, cchar *key, MprJson *prop);
 static void parseAuthStore(HttpRoute *route, cchar *key, MprJson *prop);
+static bool parseBoolean(HttpRoute *route, cchar *key, MprJson *prop);
 
 /************************************** Code **********************************/
 /*
@@ -4254,6 +4445,21 @@ PUBLIC void httpParseWarn(HttpRoute *route, cchar *fmt, ...)
 
 
 /*
+    Parse a boolean property. Only the JSON literals true and false are accepted.
+ */
+static bool parseBoolean(HttpRoute *route, cchar *key, MprJson *prop)
+{
+    if (prop->type & MPR_JSON_TRUE) {
+        return 1;
+    }
+    if (!(prop->type & MPR_JSON_FALSE)) {
+        httpParseError(route, "Bad %s value \"%s\". Use true or false.", key, prop->value);
+    }
+    return 0;
+}
+
+
+/*
     Convert a JSON string to a space-separated C string
  */
 static cchar *getList(MprJson *prop)
@@ -4293,15 +4499,31 @@ static cchar *getList(MprJson *prop)
 }
 
 
-PUBLIC int parseInclude(HttpRoute *route, MprJson *config, MprJson *inc)
+/*
+    Blend the files named by the include array into the configuration. Relative patterns resolve against the
+    directory of the including file. A pattern that matches no file is an error unless it is written as
+    { optional: "pattern" }.
+ */
+static int parseInclude(HttpRoute *route, MprJson *config, MprJson *inc, cchar *configPath)
 {
     MprJson *child, *obj;
     MprList *files;
-    cchar   *data, *errorMsg, *path;
+    cchar   *data, *dir, *errorMsg, *path, *pattern;
+    bool    optional;
     int     ji, next;
 
+    dir = mprGetPathDir(configPath);
     for (ITERATE_CONFIG(route, inc, child, ji)) {
-        files = mprGlobPathFiles(".", child->value, MPR_PATH_NO_DIRS | MPR_PATH_RELATIVE);
+        pattern = (child->type & MPR_JSON_OBJ) ? mprReadJson(child, "optional") : 0;
+        optional = pattern != 0;
+        if (!pattern) {
+            pattern = child->value;
+        }
+        files = mprGlobPathFiles(dir, pattern, MPR_PATH_NO_DIRS);
+        if (mprGetListLength(files) == 0 && !optional) {
+            httpParseError(route, "Include \"%s\" matches no file", pattern);
+            return MPR_ERR_CANT_FIND;
+        }
         for (ITERATE_ITEMS(files, path, next)) {
             if ((data = mprReadPathContents(path, NULL)) == 0) {
                 httpParseError(route, "Cannot read configuration from \"%s\"", path);
@@ -4330,6 +4552,7 @@ PUBLIC int httpLoadConfig(HttpRoute *route, cchar *path)
 {
     MprJson *config, *obj, *profiles;
     cchar   *data, *errorMsg, *profile;
+    int     rc;
 
     if (!path) {
         return 0;
@@ -4348,7 +4571,9 @@ PUBLIC int httpLoadConfig(HttpRoute *route, cchar *path)
         return MPR_ERR_CANT_READ;
     }
     if ((obj = mprGetJsonObj(config, "include")) != 0) {
-        parseInclude(route, config, obj);
+        if ((rc = parseInclude(route, config, obj, path)) < 0) {
+            return rc;
+        }
     }
     if (!route->mode) {
         if ((profile = mprGetJson(route->config, "profile")) == 0) {
@@ -4388,9 +4613,8 @@ PUBLIC int httpLoadConfig(HttpRoute *route, cchar *path)
         return MPR_ERR_BAD_STATE;
     }
     /*
-        auth.require records the requirement and auth.type installs the condition that reads it, so a route
-        with a requirement and no type in scope would parse cleanly and then serve everyone. Checked here
-        rather than in parseAuthRequire* because auth.type may follow auth.require and may be inherited.
+        A requirement with no auth type in scope would serve everyone. Checked here as auth.type may follow
+        auth.require and may be inherited.
      */
     if (httpCheckAuthorization(route) < 0) {
         route->config = 0;
@@ -4465,6 +4689,19 @@ static void parseDirectories(HttpRoute *route, cchar *key, MprJson *prop)
 }
 
 
+/*
+    Route pattern for an alias or redirect prefix. A prefix not ending in "/" ends at a segment boundary and absorbs
+    the optional trailing "/".
+ */
+static cchar *aliasPattern(cchar *prefix)
+{
+    if (sends(prefix, "/")) {
+        return sfmt("^%s(.*)$", prefix);
+    }
+    return sfmt("^%s(?=/|$)(?:/)*(.*)$", prefix);
+}
+
+
 static void parseAliases(HttpRoute *route, cchar *key, MprJson *prop)
 {
     MprJson   *child;
@@ -4482,16 +4719,16 @@ static void parseAliases(HttpRoute *route, cchar *key, MprJson *prop)
         }
         mprGetPathInfo(path, &info);
         if (info.isDir) {
-            alias = httpCreateAliasRoute(route, prefix, path, 0);
-            if (sends(prefix, "/")) {
-                httpSetRoutePattern(alias, sfmt("^%s(.*)$", prefix), 0);
-            } else {
-                /* End at a segment boundary and absorb the optional trailing "/" */
-                httpSetRoutePattern(alias, sfmt("^%s(?=/|$)(?:/)*(.*)$", prefix), 0);
+            if ((alias = httpCreateAliasRoute(route, aliasPattern(prefix), path, 0)) == 0) {
+                httpParseError(route, "Cannot create alias for %s", prefix);
+                break;
             }
             httpSetRouteTarget(alias, "run", "$1");
         } else {
-            alias = httpCreateAliasRoute(route, sjoin("^", prefix, NULL), 0, 0);
+            if ((alias = httpCreateAliasRoute(route, sjoin("^", prefix, NULL), 0, 0)) == 0) {
+                httpParseError(route, "Cannot create alias for %s", prefix);
+                break;
+            }
             httpSetRouteTarget(alias, "run", path);
         }
         httpFinalizeRoute(alias);
@@ -4543,6 +4780,10 @@ static void parseAuth(HttpRoute *route, cchar *key, MprJson *prop)
     if (prop->type & MPR_JSON_STRING) {
         /* Permits auth: "app" to set the store */
         if (smatch(prop->value, "none")) {
+            if (httpCheckRouteAccessOrder(route, key) < 0) {
+                httpParseError(route, "Cannot apply %s", key);
+                return;
+            }
             httpSetAuthStore(route->auth, NULL);
             httpSetAuthType(route->auth, NULL, 0);
         }
@@ -4599,20 +4840,26 @@ static void parseAuthRealm(HttpRoute *route, cchar *key, MprJson *prop)
 
 
 /*
-    The scalar form is handled explicitly, as parseAuthRequireUsers does. Iterating a string yields no
-    children, so "roles: 'admin'" would otherwise be discarded at parse.
+    Handle the scalar form explicitly, as parseAuthRequireUsers does: iterating a string yields no children.
  */
 static void parseAuthRequireRoles(HttpRoute *route, cchar *key, MprJson *prop)
 {
     MprJson *child;
     int     ji;
 
-    if (prop->type & MPR_JSON_STRING) {
+    if (httpCheckRouteAccessOrder(route, key) < 0) {
+        httpParseError(route, "Cannot apply %s", key);
+        return;
+    }
+    if ((prop->type & MPR_JSON_STRING) && prop->value && *prop->value) {
         httpSetAuthRequiredAbilities(route->auth, prop->value);
-    } else {
+    } else if ((prop->type & (MPR_JSON_ARRAY | MPR_JSON_OBJ)) && prop->length > 0) {
         for (ITERATE_CONFIG(route, prop, child, ji)) {
             httpSetAuthRequiredAbilities(route->auth, child->value);
         }
+    } else {
+        // An empty requirement would admit every authenticated user
+        httpParseError(route, "auth.require.roles must be a role name or a non-empty list of role names");
     }
 }
 
@@ -4622,21 +4869,27 @@ static void parseAuthRequireUsers(HttpRoute *route, cchar *key, MprJson *prop)
     MprJson *child;
     int     ji;
 
+    if (httpCheckRouteAccessOrder(route, key) < 0) {
+        httpParseError(route, "Cannot apply %s", key);
+        return;
+    }
     if (prop->type & MPR_JSON_STRING) {
         if (smatch(prop->value, "*")) {
             httpSetAuthAnyValidUser(route->auth);
         } else {
             httpSetAuthPermittedUsers(route->auth, prop->value);
         }
-    } else if (prop->type & MPR_JSON_OBJ) {
+    } else if ((prop->type & (MPR_JSON_ARRAY | MPR_JSON_OBJ)) && prop->length > 0) {
         for (ITERATE_CONFIG(route, prop, child, ji)) {
-            if (smatch(prop->value, "*")) {
+            if (smatch(child->value, "*")) {
                 httpSetAuthAnyValidUser(route->auth);
                 break;
             } else {
                 httpSetAuthPermittedUsers(route->auth, getList(child));
             }
         }
+    } else {
+        httpParseError(route, "auth.require.users must be \"*\", a user name or a non-empty list of user names");
     }
 }
 
@@ -4663,13 +4916,21 @@ static void parseAuthSessionCookie(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseAuthSessionCookiePersist(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteCookiePersist(route, smatch(prop->value, "true"));
+    httpSetRouteCookiePersist(route, parseBoolean(route, key, prop));
 }
 
 
 static void parseAuthSessionCookieSame(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteCookieSame(route, prop->value);
+    if (httpSetRouteCookieSame(route, prop->value) < 0) {
+        httpParseError(route, "Bad %s value \"%s\". Use lax, strict or none.", key, prop->value);
+    }
+}
+
+
+static void parseAuthSessionSecure(HttpRoute *route, cchar *key, MprJson *prop)
+{
+    httpSetRouteCookieSecure(route, parseBoolean(route, key, prop));
 }
 
 
@@ -4681,7 +4942,7 @@ static void parseAuthSessionEnable(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseAuthSessionVisible(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteSessionVisibility(route, scaselessmatch(prop->value, "true"));
+    httpSetRouteSessionVisibility(route, parseBoolean(route, key, prop));
 }
 
 
@@ -4701,9 +4962,18 @@ static void parseAuthType(HttpRoute *route, cchar *key, MprJson *prop)
     auth = route->auth;
     type = prop->value;
 
+    if (httpCheckRouteAccessOrder(route, key) < 0) {
+        httpParseError(route, "Cannot apply %s", key);
+        return;
+    }
     if (httpSetAuthType(auth, type, 0) < 0) {
         httpParseError(route, "The %s AuthType is not available on this platform", type);
     }
+#if !ME_COM_SSL
+    if (smatch(type, "basic") || smatch(type, "form")) {
+        httpParseWarn(route, "auth.type %s sends passwords in clear text and this build has no TLS", type);
+    }
+#endif
     if (type && !smatch(type, "none") && !smatch(type, "app")) {
         httpAddRouteCondition(route, "auth", 0, 0);
     }
@@ -4738,7 +5008,7 @@ static void parseAuthUsers(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseAutoFinalize(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteAutoFinalize(route, (smatch(prop->value, "true")));
+    httpSetRouteAutoFinalize(route, parseBoolean(route, key, prop));
 }
 
 
@@ -4780,7 +5050,7 @@ static void parseCache(HttpRoute *route, cchar *key, MprJson *prop)
         }
     }
 #else
-    mprLog("error http config", 0, "Cache directive not built in binary");
+    httpParseError(route, "Cache is not included in this build (ME_HTTP_CACHE)");
 #endif
 }
 
@@ -4811,6 +5081,11 @@ static void parseConditions(HttpRoute *route, cchar *key, MprJson *prop)
         httpParseError(route, "Bad condition: %s", prop->value);
         return;
     }
+    if ((scaselessmatch(name, "auth") || scaselessmatch(name, "allowDeny")) &&
+        httpCheckRouteAccessOrder(route, key) < 0) {
+        httpParseError(route, "Cannot apply %s", key);
+        return;
+    }
     if (httpAddRouteCondition(route, name, details, not ? HTTP_ROUTE_NOT : 0) < 0) {
         httpParseError(route, "Bad condition: %s", prop->value);
         return;
@@ -4819,13 +5094,16 @@ static void parseConditions(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseCgiEscape(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteEnvEscape(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteEnvEscape(route, parseBoolean(route, key, prop));
 }
 
 
 static void parseCgiPrefix(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteEnvPrefix(route, prop->value);
+    if (httpSetRouteEnvPrefix(route, prop->value) < 0) {
+        httpParseError(route, "Bad %s value \"%s\". The prefix must be non-empty and not begin with HTTP_", key,
+                       prop->value);
+    }
 }
 
 
@@ -4853,7 +5131,7 @@ static void parseDatabase(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseDeleteUploads(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteAutoDelete(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteAutoDelete(route, parseBoolean(route, key, prop));
 }
 
 
@@ -4893,13 +5171,13 @@ static void parseFormatsResponse(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseFollowSymlinks(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteFollowSymlinks(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteFollowSymlinks(route, parseBoolean(route, key, prop));
 }
 
 
 static void parseServeSensitive(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteServeSensitive(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteServeSensitive(route, parseBoolean(route, key, prop));
 }
 
 
@@ -4971,6 +5249,7 @@ static void parseHost(HttpRoute *route, cchar *key, MprJson *prop)
 
     host = httpCloneHost(route->host);
     newRoute = httpCreateInheritedRoute(route);
+    route->children++;
     httpSetRouteHost(newRoute, host);
     httpSetHostDefaultRoute(host, newRoute);
     httpParseAll(newRoute, key, prop);
@@ -4997,13 +5276,13 @@ static void parseHosts(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseHttp2(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpEnableHttp2(smatch(prop->value, "true"));
+    httpEnableHttp2(parseBoolean(route, key, prop));
 }
 
 
 static void parseHttp2Cleartext(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpEnableHttp2Cleartext((prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpEnableHttp2Cleartext(parseBoolean(route, key, prop));
 }
 
 
@@ -5042,6 +5321,23 @@ static void parseLanguages(HttpRoute *route, cchar *key, MprJson *prop)
 }
 
 
+/*
+    Limits consumed before a request is routed come from the endpoint's first host default route. Refuse a value
+    set on any other route.
+ */
+static bool checkConnectionLimit(HttpRoute *route, cchar *key)
+{
+    HttpHost *host;
+
+    host = route->host;
+    if (host ? route == host->defaultRoute : route->parent == 0) {
+        return 1;
+    }
+    httpParseError(route, "Limit \"%s\" applies to connections and cannot be set inside a route", key);
+    return 0;
+}
+
+
 static void parseLimits(HttpRoute *route, cchar *key, MprJson *prop)
 {
     httpGraduateLimits(route, 0);
@@ -5051,7 +5347,13 @@ static void parseLimits(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsCache(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    mprSetCacheLimits(route->host->responseCache, 0, 0, httpGetNumber(prop->value), 0);
+    ssize size;
+
+    if (httpGetSize(prop->value, &size) < 0) {
+        httpParseError(route, "Cache limit %s does not fit this platform", prop->value);
+        return;
+    }
+    mprSetCacheLimits(route->host->responseCache, 0, 0, size, 0);
 }
 
 
@@ -5069,6 +5371,9 @@ static void parseLimitsChunk(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsClients(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     if (httpCheckDefense(key) < 0) {
         httpParseError(route, "Limit \"%s\" cannot be enforced in this build", key);
         return;
@@ -5079,14 +5384,16 @@ static void parseLimitsClients(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsConnections(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     route->limits->connectionsMax = httpGetInt(prop->value);
 }
 
 
 static void parseLimitsConnectionsPerClient(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    if (httpCheckDefense(key) < 0) {
-        httpParseError(route, "Limit \"%s\" cannot be enforced in this build", key);
+    if (!checkConnectionLimit(route, key)) {
         return;
     }
     route->limits->connectionsPerClientMax = httpGetInt(prop->value);
@@ -5101,12 +5408,10 @@ static void parseLimitsDepletion(HttpRoute *route, cchar *key, MprJson *prop)
     policy = prop->value;
 
     if (scmp(policy, "restart") == 0) {
-#if VXWORKS
-        flags = MPR_ALLOC_POLICY_RESTART;
-#else
-        /* Appman will restart */
+        /*
+            The supervisor handles restarts on VxWorks.
+         */
         flags = MPR_ALLOC_POLICY_EXIT;
-#endif
     } else if (scmp(policy, "continue") == 0) {
         flags = MPR_ALLOC_POLICY_PRUNE;
     } else {
@@ -5125,6 +5430,9 @@ static void parseLimitsFiles(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsKeepAlive(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     route->limits->keepAliveMax = httpGetInt(prop->value);
 }
 
@@ -5133,7 +5441,10 @@ static void parseLimitsMemory(HttpRoute *route, cchar *key, MprJson *prop)
 {
     ssize maxMem;
 
-    maxMem = (ssize) httpGetNumber(prop->value);
+    if (httpGetSize(prop->value, &maxMem) < 0) {
+        httpParseError(route, "Memory limit %s does not fit this platform", prop->value);
+        return;
+    }
     mprSetMemLimits(maxMem / 100 * 85, maxMem, -1);
 }
 
@@ -5156,16 +5467,15 @@ static void parseLimitsPacket(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsProcesses(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    if (httpCheckDefense(key) < 0) {
-        httpParseError(route, "Limit \"%s\" cannot be enforced in this build", key);
-        return;
-    }
     route->limits->processMax = httpGetInt(prop->value);
 }
 
 
 static void parseLimitsRequestsPerClient(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     if (httpCheckDefense(key) < 0) {
         httpParseError(route, "Limit \"%s\" cannot be enforced in this build", key);
         return;
@@ -5194,6 +5504,9 @@ static void parseLimitsRxFormCount(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseLimitsRxHeader(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     route->limits->headerSize = httpGetInt(prop->value);
 }
 
@@ -5206,6 +5519,9 @@ static void parseLimitsStreams(HttpRoute *route, cchar *key, MprJson *prop)
 {
     int size;
 
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     size = httpGetInt(prop->value);
     if (size < 1) {
         size = 1;
@@ -5227,8 +5543,17 @@ static void parseLimitsSessions(HttpRoute *route, cchar *key, MprJson *prop)
 }
 
 
+static void parseLimitsSessionsPerUser(HttpRoute *route, cchar *key, MprJson *prop)
+{
+    route->limits->sessionsPerUserMax = httpGetInt(prop->value);
+}
+
+
 static void parseLimitsUri(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     route->limits->uriSize = httpGetInt(prop->value);
 }
 
@@ -5294,6 +5619,9 @@ static void parseLimitsWindow(HttpRoute *route, cchar *key, MprJson *prop)
 {
     int size;
 
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     size = httpGetInt(prop->value);
     if (size < HTTP2_MIN_WINDOW) {
         size = HTTP2_MIN_WINDOW;
@@ -5441,19 +5769,31 @@ static void createRedirectAlias(HttpRoute *route, int status, cchar *from, cchar
     if (from == 0 || *from == '\0') {
         from = "/";
     }
-    if (sends(from, "/")) {
-        pattern = sfmt("^%s%s(.*)$", route->prefix, from);
-    } else {
-        /* End at a segment boundary and absorb the optional trailing "/" */
-        pattern = sfmt("^%s%s(?=/|$)(?:/)*(.*)$", route->prefix, from);
+    pattern = aliasPattern(sjoin(route->prefix, from, NULL));
+    if ((alias = httpCreateAliasRoute(route, pattern, 0, 0)) == 0) {
+        httpParseError(route, "Cannot create redirect for %s", from);
+        return;
     }
-    alias = httpCreateAliasRoute(route, pattern, 0, 0);
     httpSetRouteMethods(alias, "*");
     httpSetRouteTarget(alias, "redirect", sfmt("%d %s/$1", status, to));
     if (sstarts(to, "https")) {
         httpAddRouteCondition(alias, "secure", to, HTTP_ROUTE_REDIRECT);
     }
     httpFinalizeRoute(alias);
+}
+
+
+/*
+    Redirecting to https needs a TLS stack to serve the secure side. Fail the configuration without one.
+ */
+static bool requireTls(HttpRoute *route, cchar *what)
+{
+#if ME_COM_SSL
+    return 1;
+#else
+    httpParseError(route, "%s requires TLS, which is not included in this build", what);
+    return 0;
+#endif
 }
 
 
@@ -5478,6 +5818,9 @@ static void parseRedirect(HttpRoute *route, cchar *key, MprJson *prop)
         /* skip */
     } else if (prop->type & MPR_JSON_STRING) {
         if (smatch(prop->value, "secure") || smatch(prop->value, "https://")) {
+            if (!requireTls(route, "redirect secure")) {
+                return;
+            }
             httpAddRouteCondition(route, "secure", "https://", HTTP_ROUTE_REDIRECT);
         } else {
             createRedirectAlias(route, 0, "/", prop->value);
@@ -5500,6 +5843,9 @@ static void parseRedirect(HttpRoute *route, cchar *key, MprJson *prop)
                 }
             }
             if (smatch(child->value, "secure")) {
+                if (!requireTls(route, "redirect secure")) {
+                    return;
+                }
                 httpAddRouteCondition(route, "secure", "https://", HTTP_ROUTE_REDIRECT);
             } else {
                 createRedirectAlias(route, (int) stoi(status), from, to);
@@ -5511,7 +5857,7 @@ static void parseRedirect(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseRenameUploads(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteRenameUploads(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteRenameUploads(route, parseBoolean(route, key, prop));
 }
 
 
@@ -5594,6 +5940,7 @@ static void parseRoute(HttpRoute *route, cchar *key, MprJson *prop)
             if (!newRoute) {
                 newRoute = httpCreateInheritedRoute(route);
                 httpSetRouteHost(newRoute, route->host);
+                route->children++;
             }
         } else {
             newRoute = route;
@@ -5667,7 +6014,9 @@ static void parseServerDefenses(HttpRoute *route, cchar *key, MprJson *prop)
     int     ji;
 
     for (ITERATE_CONFIG(route, prop, child, ji)) {
-        httpAddDefenseFromJson(child->name, 0, child);
+        if (httpAddDefenseFromJson(child->name, 0, child) < 0) {
+            httpParseError(route, "Defense \"%s\" names an unknown remedy", child->name);
+        }
     }
 }
 #endif
@@ -5708,7 +6057,10 @@ static void parseServerListen(HttpRoute *route, cchar *key, MprJson *prop)
                     route->ssl = mprCreateSsl(1);
                 }
             }
-            httpSecureEndpoint(endpoint, route->ssl);
+            if (httpSecureEndpoint(endpoint, route->ssl) < 0) {
+                httpParseError(route, "Cannot listen on %s: this build has no TLS", child->value);
+                return;
+            }
             if (!host->secureEndpoint) {
                 httpSetHostSecureEndpoint(host, endpoint);
             }
@@ -5717,10 +6069,12 @@ static void parseServerListen(HttpRoute *route, cchar *key, MprJson *prop)
             Single stack networks cannot support IPv4 and IPv6 with one socket. So create a specific IPv6 endpoint.
             This is currently used by VxWorks and Windows versions prior to Vista (i.e. XP)
          */
-        if (!schr(prop->value, ':') && mprHasIPv6() && !mprHasDualNetworkStack()) {
+        if (!ip && mprHasIPv6() && !mprHasDualNetworkStack()) {
             dual = httpCreateEndpoint("::", port, NULL);
             httpAddHostToEndpoint(dual, host);
-            httpSecureEndpoint(dual, route->ssl);
+            if (secure) {
+                httpSecureEndpoint(dual, route->ssl);
+            }
         }
     }
 }
@@ -5754,7 +6108,10 @@ static void parseLog(HttpRoute *route, cchar *key, MprJson *prop)
     level = (int) stoi(mprReadJson(prop, "level"));
     backup = (int) stoi(mprReadJson(prop, "backup"));
     anew = smatch(mprReadJson(prop, "anew"), "true");
-    size = (ssize) httpGetNumber(mprReadJson(prop, "size"));
+    if (httpGetSize(mprReadJson(prop, "size"), &size) < 0) {
+        httpParseError(route, "Log size does not fit this platform");
+        return;
+    }
     timestamp = httpGetNumber(mprReadJson(prop, "timestamp"));
 
     if (size < HTTP_TRACE_MIN_LOG_SIZE) {
@@ -5849,7 +6206,7 @@ static void parseServerMonitors(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseShowErrors(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteShowErrors(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteShowErrors(route, parseBoolean(route, key, prop));
 }
 
 
@@ -5901,7 +6258,12 @@ static void parseSslAuthorityPath(HttpRoute *route, cchar *key, MprJson *prop)
 {
     cchar *path;
 
+#if !ME_COM_OPENSSL
+    path = 0;
+    httpParseError(route, "ssl.authority.path is supported by the OpenSSL provider only. Use ssl.authority.file");
+#else
     path = httpExpandRouteVars(route, prop->value);
+#endif
     if (path && *path) {
         if (!mprPathExists(path, R_OK)) {
             httpParseError(route, "Cannot find ssl.authority.path %s", path);
@@ -6010,7 +6372,7 @@ static void parseSslLogLevel(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseSslRenegotiate(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    mprSetSslRenegotiate(route->ssl, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    mprSetSslRenegotiate(route->ssl, parseBoolean(route, key, prop));
 }
 
 
@@ -6031,13 +6393,13 @@ static void parseSslRevoke(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseSslRevokeChain(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    mprSetSslRevokeChain(route->ssl, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    mprSetSslRevokeChain(route->ssl, parseBoolean(route, key, prop));
 }
 
 
 static void parseSslTicket(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    mprSetSslTicket(route->ssl, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    mprSetSslTicket(route->ssl, parseBoolean(route, key, prop));
 }
 
 
@@ -6047,8 +6409,10 @@ static void parseSslVerifyClient(HttpRoute *route, cchar *key, MprJson *prop)
         mprVerifySslPeer(route->ssl, "require");
     } else if (prop->type & MPR_JSON_FALSE) {
         mprVerifySslPeer(route->ssl, 0);
-    } else {
+    } else if (smatch(prop->value, "none") || smatch(prop->value, "optional") || smatch(prop->value, "require")) {
         mprVerifySslPeer(route->ssl, prop->value);
+    } else {
+        httpParseError(route, "Unknown ssl.verify.client value \"%s\". Use none, optional or require.", prop->value);
     }
 }
 
@@ -6068,13 +6432,13 @@ static void parseSslVerifyDepth(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseSslVerifyIssuer(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    mprVerifySslIssuer(route->ssl, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    mprVerifySslIssuer(route->ssl, parseBoolean(route, key, prop));
 }
 
 
 static void parseStealth(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteStealth(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteStealth(route, parseBoolean(route, key, prop));
 }
 
 
@@ -6138,6 +6502,9 @@ static void parseTimeoutsExit(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseTimeoutsParse(HttpRoute *route, cchar *key, MprJson *prop)
 {
+    if (!checkConnectionLimit(route, key)) {
+        return;
+    }
     if (!mprGetDebugMode()) {
         route->limits->requestParseTimeout = httpGetTicks(prop->value);
     }
@@ -6178,14 +6545,20 @@ static void parseTrace(HttpRoute *route, cchar *key, MprJson *prop)
         mprLog("info http config", 0, "Already tracing. Ignoring trace configuration in config file.");
         return;
     }
-    logSize = (ssize) httpGetNumber(mprReadJson(prop, "size"));
+    if (httpGetSize(mprReadJson(prop, "size"), &logSize) < 0) {
+        httpParseError(route, "Trace log size does not fit this platform");
+        return;
+    }
     format = mprReadJson(prop, "format");
     formatter = mprReadJson(prop, "formatter");
     location = mprReadJson(prop, "location");
     level = (int) stoi(mprReadJson(prop, "level"));
     backup = (int) stoi(mprReadJson(prop, "backup"));
     anew = smatch(mprReadJson(prop, "anew"), "true");
-    maxContent = (ssize) httpGetNumber(mprReadJson(prop, "content"));
+    if (httpGetSize(mprReadJson(prop, "content"), &maxContent) < 0) {
+        httpParseError(route, "Trace content size does not fit this platform");
+        return;
+    }
 
     if (level < 0) {
         level = 0;
@@ -6236,7 +6609,7 @@ static void parseWebSocketsOrigin(HttpRoute *route, cchar *key, MprJson *prop)
 
 static void parseXsrf(HttpRoute *route, cchar *key, MprJson *prop)
 {
-    httpSetRouteXsrf(route, (prop->type & MPR_JSON_TRUE) ? 1 : 0);
+    httpSetRouteXsrf(route, parseBoolean(route, key, prop));
 }
 
 
@@ -6299,6 +6672,29 @@ PUBLIC int httpGetInt(cchar *value)
 }
 
 
+/*
+    Read a byte size into an ssize. A size that does not fit the platform's ssize is refused rather than truncated.
+    "unlimited" is the largest representable size.
+ */
+PUBLIC int httpGetSize(cchar *value, ssize *size)
+{
+    uint64 num;
+
+    assert(size);
+    *size = 0;
+    num = httpGetNumber(value);
+    if (num == HTTP_UNLIMITED) {
+        *size = MAXSSIZE;
+        return 0;
+    }
+    if (num > (uint64) MAXSSIZE) {
+        return MPR_ERR_WONT_FIT;
+    }
+    *size = (ssize) num;
+    return 0;
+}
+
+
 PUBLIC int httpInitParser()
 {
     HTTP->parsers = mprCreateHash(0, MPR_HASH_STATIC_VALUES);
@@ -6325,6 +6721,7 @@ PUBLIC int httpInitParser()
     httpAddConfig("http.auth.session.cookie", parseAuthSessionCookie);
     httpAddConfig("http.auth.session.persist", parseAuthSessionCookiePersist);
     httpAddConfig("http.auth.session.same", parseAuthSessionCookieSame);
+    httpAddConfig("http.auth.session.secure", parseAuthSessionSecure);
     httpAddConfig("http.auth.session.enable", parseAuthSessionEnable);
     httpAddConfig("http.auth.session.visible", parseAuthSessionVisible);
     httpAddConfig("http.auth.store", parseAuthStore);
@@ -6378,6 +6775,7 @@ PUBLIC int httpInitParser()
     httpAddConfig("http.limits.processes", parseLimitsProcesses);
     httpAddConfig("http.limits.requests", parseLimitsRequestsPerClient);
     httpAddConfig("http.limits.sessions", parseLimitsSessions);
+    httpAddConfig("http.limits.sessionsPerUser", parseLimitsSessionsPerUser);
     httpAddConfig("http.limits.txBody", parseLimitsTxBody);
     httpAddConfig("http.limits.upload", parseLimitsUpload);
     httpAddConfig("http.limits.uploadParts", parseLimitsUploadParts);
@@ -6493,6 +6891,7 @@ typedef struct HttpDigest {
     char *opaque;
     char *qop;
     char *realm;
+    char *response;
     char *stale;
     char *uri;
     int count;                      /**< Client-side nonce count for the next request */
@@ -6514,15 +6913,8 @@ static int parseDigestNonce(char *nonce, cchar **hash, cchar **realm, MprTime *w
     Extract the next Digest parameter value from *tokp and unescape it in place. Advances *tokp past
     the value and its delimiter. Sets *seenComma when the value was unquoted, i.e. comma-delimited.
 
-    Two properties here are security relevant and are covered by test/api/digest.tst.c:
-
-    1. A quoted-pair escapes the next character, INCLUDING a quote (RFC 9110 5.6.4). A scanner that
-       stops at an escaped quote terminates the value early and the remainder is re-parsed as further
-       key=value pairs, letting an attacker inject Digest parameters from inside one value.
-
-    2. The unescape reads exactly one byte per iteration and never consumes a backslash unless a
-       character follows it. Advancing the read pointer twice per iteration would walk past the
-       terminator on an odd-length value.
+    A quoted-pair escapes the next character, including a quote (RFC 9110 5.6.4), so an escaped quote does not
+    end the value. The unescape reads one byte per iteration and consumes a backslash only if a character follows.
  */
 PUBLIC char *httpParseAuthValue(char **tokp, int *seenComma)
 {
@@ -6689,11 +7081,12 @@ PUBLIC int httpDigestParse(HttpStream *stream, cchar **username, cchar **passwor
                     Store the response digest in the password field. This is MD5(HA1:nonce:HA2) where
                     HA1 is MD5(user:realm:password) and HA2 is MD5(method:digestUri)
                  */
+                if (dp->response) {
+                    return MPR_ERR_BAD_FORMAT;
+                }
+                dp->response = sclone(value);
                 if (password) {
-                    if (*password) {
-                        return MPR_ERR_BAD_FORMAT;
-                    }
-                    *password = sclone(value);
+                    *password = dp->response;
                 }
                 stream->encoded = 1;
             }
@@ -6794,10 +7187,7 @@ PUBLIC int httpDigestParse(HttpStream *stream, cchar **username, cchar **passwor
             return MPR_ERR_BAD_STATE;
 
         } else if ((when + (ME_DIGEST_NONCE_DURATION * TPS)) < mprGetTime()) {
-            /*
-                Both sides must be MprTime milliseconds. Do not convert to seconds: a time_t in this
-                expression is 32-bit on some targets and overflows in 2038.
-             */
+            // Compare in MprTime milliseconds: a 32-bit time_t overflows in 2038
             httpLogStream(stream, "auth.digest.error", "error", "msg:Access denied. Nonce is stale");
             return MPR_ERR_BAD_STATE;
 
@@ -6805,11 +7195,16 @@ PUBLIC int httpDigestParse(HttpStream *stream, cchar **username, cchar **passwor
             httpLogStream(stream, "auth.digest.error", "error",
                           "msg:Access denied. Digest uri does not match the request, uri:%s", dp->uri);
             return MPR_ERR_BAD_STATE;
-
-        } else if (checkNonceCount(stream, dp) < 0) {
+        }
+        // Verify the response before recording its count so only a verified credential advances the count
+        rx->passwordDigest = calcDigest(stream, dp, *username);
+        if (!rx->passwordDigest || !dp->response || !smatchsec(dp->response, rx->passwordDigest)) {
+            httpLogStream(stream, "auth.digest.error", "error", "msg:Access denied. Bad digest response");
             return MPR_ERR_BAD_STATE;
         }
-        rx->passwordDigest = calcDigest(stream, dp, *username);
+        if (checkNonceCount(stream, dp) < 0) {
+            return MPR_ERR_BAD_STATE;
+        }
     } else {
         if (dp->domain == 0 || dp->opaque == 0 || dp->algorithm == 0 || dp->stale == 0) {
             return MPR_ERR_BAD_FORMAT;
@@ -6845,12 +7240,9 @@ static cchar *digestUriPath(cchar *uri)
 /*
     Test that the client's uri parameter names the resource being requested (RFC 7616 3.4.6).
 
-    HA2 is computed from this field on both sides, so without this test a captured Authorization header
-    verifies against any request line. The authorization decision for the new path is then made on the
-    new path's route, so the credential yields whatever that route grants the user.
-
-    rx->originalUri is the request-target as it arrived and is never rewritten by routing, which makes it
-    the stable anchor. rx->uri is that target with the query removed - the form some clients put in uri=.
+    HA2 is computed from this field, so without the test a captured header verifies against any request line.
+    rx->originalUri is the request-target as received. rx->uri (the target without query) is accepted only
+    when the request has no query.
  */
 static bool matchDigestUri(HttpStream *stream, cchar *uri)
 {
@@ -6858,7 +7250,7 @@ static bool matchDigestUri(HttpStream *stream, cchar *uri)
 
     rx = stream->rx;
     uri = digestUriPath(uri);
-    if (smatch(uri, rx->originalUri) || smatch(uri, rx->uri)) {
+    if (smatch(uri, rx->originalUri) || (!schr(rx->originalUri, '?') && smatch(uri, rx->uri))) {
         return 1;
     }
     if (rx->route->flags & HTTP_ROUTE_DOTNET_DIGEST_FIX) {
@@ -6878,10 +7270,8 @@ static bool matchDigestUri(HttpStream *stream, cchar *uri)
     nonce, so remembering the highest value seen makes each credential single-use: a verbatim replay
     carries an nc that is no longer greater than the one already recorded.
 
-    The record is keyed on the nonce and expires with it, so nothing accumulates beyond the nonce
-    lifetime. ME_MAX_DIGEST_NONCES caps the store and the entries closest to expiry are pruned first.
-    The cap is a memory bound, not a guarantee: an attacker able to solicit a full cap's worth of fresh
-    challenges within one nonce lifetime can age out a captured nonce's record.
+    The record is keyed on the nonce and expires with it. ME_MAX_DIGEST_NONCES caps the store, evicting the
+    least recently written record, so the cap is not a replay guarantee.
  */
 static int checkNonceCount(HttpStream *stream, HttpDigest *dp)
 {
@@ -6947,6 +7337,7 @@ static void manageDigestData(HttpDigest *dp, int flags)
         mprMark(dp->opaque);
         mprMark(dp->qop);
         mprMark(dp->realm);
+        mprMark(dp->response);
         mprMark(dp->stale);
         mprMark(dp->uri);
     }
@@ -6991,14 +7382,12 @@ PUBLIC void httpDigestLogin(HttpStream *stream)
  */
 PUBLIC bool httpDigestSetHeaders(HttpStream *stream, cchar *username, cchar *password)
 {
-    Http       *http;
     HttpTx     *tx;
     HttpDigest *dp;
     HttpUri    *uri;
     char       *ha1, *ha2, *digest, *cnonce;
     cchar      *target;
 
-    http = stream->http;
     tx = stream->tx;
     if ((dp = stream->authData) == 0) {
         /* Need to await a failing auth response */
@@ -7011,7 +7400,10 @@ PUBLIC bool httpDigestSetHeaders(HttpStream *stream, cchar *username, cchar *pas
     uri = tx->parsedUri;
     target = (uri->query && *uri->query) ? sfmt("%s?%s", uri->path, uri->query) : uri->path;
 
-    cnonce = sfmt("%s:%s:%x", http->secret, dp->realm, (int) http->now);
+    // The cnonce is sent to the server so must be fresh entropy, never derived from http->secret
+    if ((cnonce = mprGetRandomString(16)) == 0) {
+        return 0;
+    }
     ha1 = mprGetMD5(sfmt("%s:%s:%s", username, dp->realm, password));
     ha2 = mprGetMD5(sfmt("%s:%s", tx->method, target));
     if (smatch(dp->qop, "auth")) {
@@ -7039,8 +7431,7 @@ PUBLIC bool httpDigestSetHeaders(HttpStream *stream, cchar *username, cchar *pas
 
     The nonce is base64(MD5(secret:realm:hexTime:hexCounter):realm:hexTime:hexCounter). The server
     secret is bound into the nonce through a one-way hash and is never transmitted in a recoverable
-    form. Base64 is a transport encoding, not a confidentiality protection. The realm, timestamp and
-    counter stay in cleartext because the verifier needs them to recompute the hash and none is secret.
+    form. The realm, timestamp and counter stay in cleartext because the verifier needs them.
 
     SECURITY Acceptable: MD5 is used here for legacy digest authentication nonce construction.
  */
@@ -7068,21 +7459,30 @@ static char *createDigestNonce(HttpStream *stream, cchar *secret, cchar *realm)
  */
 static int parseDigestNonce(char *nonce, cchar **hash, cchar **realm, MprTime *when, cchar **counter)
 {
-    char *tok, *decoded, *whenStr;
+    char *tok, *decoded, *cleartext, *whenStr;
 
     *hash = *realm = *counter = 0;
     *when = 0;
     if ((decoded = mprDecode64(nonce)) == 0) {
         return MPR_ERR_CANT_READ;
     }
+    // Accept only the canonical encoding so one nonce has one spelling
+    if (!smatch(mprEncode64(decoded), nonce)) {
+        return MPR_ERR_BAD_FORMAT;
+    }
+    cleartext = sclone(decoded);
     *hash = stok(decoded, ":", &tok);
     *realm = stok(NULL, ":", &tok);
     whenStr = stok(NULL, ":", &tok);
     *counter = stok(NULL, ":", &tok);
-    if (*hash == 0 || *realm == 0 || whenStr == 0 || *counter == 0) {
+    if (*hash == 0 || *realm == 0 || whenStr == 0 || *counter == 0 || tok) {
         return MPR_ERR_BAD_FORMAT;
     }
     *when = (MprTime) stoiradix(whenStr, 16, NULL);
+    // Accept only the cleartext that createDigestNonce formats (stok and stoiradix are lenient)
+    if (!smatch(cleartext, sfmt("%s:%s:%llx:%s", *hash, *realm, *when, *counter))) {
+        return MPR_ERR_BAD_FORMAT;
+    }
     return 0;
 }
 
@@ -7214,9 +7614,7 @@ PUBLIC bool httpShouldRenderDirListing(HttpStream *stream)
         return 0;
     }
     if (dir->enabled && tx->fileInfo.isDir && sends(rx->pathInfo, "/")) {
-        /*
-            Query options modify a per-request copy so the route configuration is never changed
-         */
+        // Query options modify a per-request copy, not the route configuration
         if ((stream->reqData = copyDirObj(dir)) == 0) {
             return 0;
         }
@@ -7569,9 +7967,7 @@ static void outputLine(HttpQueue *q, MprDirEntry *ep, cchar *path, int nameSize)
         tm.tm_hour,  tm.tm_min);
     len = (int) strlen(ep->name) + (int) strlen(dirSuffix);
 
-    /*
-        URI-encode link targets, then HTML-escape targets and text.
-     */
+    // URI-encode link targets, then HTML-escape targets and text
     href = mprEscapeHtml(mprUriEncode(ep->name, MPR_ENCODE_JS_URI_COMPONENT));
     text = mprEscapeHtml(ep->name);
 
@@ -7901,6 +8297,41 @@ PUBLIC HttpEndpoint *httpCreateConfiguredEndpoint(HttpHost *host, cchar *home, c
 }
 
 
+static bool isDocumentHandler(HttpStage *handler)
+{
+    return handler && (smatch(handler->name, "fileHandler") || smatch(handler->name, "dirHandler"));
+}
+
+
+static bool routeServesDocuments(HttpRoute *route)
+{
+    MprKey *kp;
+
+    if (isDocumentHandler(route->handler)) {
+        return 1;
+    }
+    for (ITERATE_KEYS(route->extensions, kp)) {
+        if (isDocumentHandler((HttpStage*) kp->data)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+// Answer script extensions with no configured handler as missing, not as source
+static void refuseScriptSource(HttpRoute *route)
+{
+    char *ext, *tok;
+
+    for (ext = stok(sclone(ME_HTTP_SCRIPT_EXTENSIONS), " ", &tok); ext; ext = stok(NULL, " ", &tok)) {
+        if (!mprLookupKey(route->extensions, ext)) {
+            httpAddRouteHandler(route, "errorHandler", ext);
+        }
+    }
+}
+
+
 static bool validateEndpoint(HttpEndpoint *endpoint)
 {
     HttpHost  *host;
@@ -7922,17 +8353,26 @@ static bool validateEndpoint(HttpEndpoint *endpoint)
     }
     for (nextRoute = 0; (route = mprGetNextItem(host->routes, &nextRoute)) != 0; ) {
         if (!route->handler && !mprLookupKey(route->extensions, "")) {
+            // Routes using the default file handler must still protect script source
+            refuseScriptSource(route);
             httpAddRouteHandler(route, "fileHandler", "");
             httpAddRouteIndex(route, "index.html");
+        }
+        /*
+            A route that serves documents must name them: the default is the server home, which holds configuration and
+            keys
+         */
+        if (!(route->flags & HTTP_ROUTE_DOCUMENTS_SET) && routeServesDocuments(route)) {
+            mprLog("error http", 0, "Route \"%s\" has no Documents directory and would serve the server home %s",
+                   route->pattern, route->home);
+            return 0;
         }
     }
     return 1;
 }
 
 
-/*
-    Enforce the largest endpoint limit at the process-wide socket layer before allocating HTTP state.
- */
+// Enforce the largest endpoint limit at the process-wide socket layer before allocating HTTP state
 #if ME_COM_SSL
 static int preloadEndpointSsl(HttpEndpoint *endpoint, MprSsl *ssl)
 {
@@ -8368,19 +8808,28 @@ PUBLIC void httpError(HttpStream *stream, int flags, cchar *fmt, ...)
 }
 
 
-static void errorRedirect(HttpStream *stream, cchar *uri)
+/*
+    Redirect to the error document. The text was already templated by errorv, so it is not templated again. Return true
+    if the error is answered by the redirect.
+ */
+static bool errorRedirect(HttpStream *stream, cchar *uri)
 {
-    HttpTx *tx;
+    HttpTx  *tx;
+    HttpUri *link;
 
     tx = stream->tx;
     if (sstarts(uri, "http") || (tx->flags & HTTP_TX_HEADERS_CREATED)) {
-        httpRedirect(stream, HTTP_CODE_MOVED_PERMANENTLY, uri);
-    } else {
-        tx->errorDocument = httpLinkAbs(stream, uri);
-        //  Cap input and output until prepErrorDoc can reconstitute the request
-        tx->finalized = tx->finalizedInput = tx->finalizedOutput = 1;
-        httpSetState(stream, HTTP_STATE_FINALIZED);
+        httpRedirectUri(stream, HTTP_CODE_MOVED_PERMANENTLY, uri);
+        return httpGetTxHeader(stream, "Location") != 0;
     }
+    if ((link = httpCreateUri(httpEscapeUriTarget(uri), 0)) == 0 || !link->valid) {
+        return 0;
+    }
+    tx->errorDocument = httpUriToString(httpResolveUri(stream, stream->rx->parsedUri, link), 0);
+    //  Cap input and output until prepErrorDoc can reconstitute the request
+    tx->finalized = tx->finalizedInput = tx->finalizedOutput = 1;
+    httpSetState(stream, HTTP_STATE_FINALIZED);
+    return 1;
 }
 
 
@@ -8470,8 +8919,7 @@ static void errorv(HttpStream *stream, int flags, cchar *fmt, va_list args)
                         rx->route->callback(stream, HTTP_ROUTE_HOOK_ERROR, &uri);
                     }
                     if (uri && !smatch(uri, rx->uri)) {
-                        errorRedirect(stream, uri);
-                        redirected = 1;
+                        redirected = errorRedirect(stream, uri);
                     }
                 }
                 if (status && !redirected) {
@@ -8571,6 +9019,7 @@ typedef struct FilePut {
     MprFile *file;                      /* Open destination: the staging file or the target */
     cchar *stagingPath;                 /* Staging file to rename over the target. Null if writing in place */
     bool created;                       /* This PUT created the target */
+    MprOff remaining;                   /* Bytes a ranged PUT has still to write, or -1 if not ranged */
 } FilePut;
 
 /***************************** Forward Declarations ***************************/
@@ -8590,10 +9039,12 @@ static void startFileHandler(HttpQueue *q);
 static MprFile *openGetFile(HttpStream *stream);
 static MprFile *openPutFile(HttpStream *stream, cchar *path, int flags, int perms);
 static void startPutRequest(HttpQueue *q);
+static int replaceFile(cchar *from, cchar *to);
 
 /*********************************** Code *************************************/
 /*
-    Match whole path segments to avoid rejecting names such as legit.git.html.
+    Match whole path segments to avoid rejecting names such as legit.git.html. Backup suffixes apply to every segment so
+    the contents of a directory such as site.bak/ are hidden too.
  */
 PUBLIC bool httpIsSensitivePath(cchar *path)
 {
@@ -8617,11 +9068,9 @@ PUBLIC bool httpIsSensitivePath(cchar *path)
                 return 1;
             }
         }
-        if (*end == '\0') {
-            for (cp = suffixes; *cp; cp++) {
-                if (len > slen(*cp) && sncaselesscmp(end - slen(*cp), *cp, slen(*cp)) == 0) {
-                    return 1;
-                }
+        for (cp = suffixes; *cp; cp++) {
+            if (len > slen(*cp) && sncaselesscmp(end - slen(*cp), *cp, slen(*cp)) == 0) {
+                return 1;
             }
         }
     }
@@ -8851,6 +9300,19 @@ static void closeFileHandler(HttpQueue *q)
 }
 
 
+/*
+    Atomically replace the target with the staged file. Windows rename fails if the target exists, so use MoveFileEx.
+ */
+static int replaceFile(cchar *from, cchar *to)
+{
+#if ME_WIN_LIKE
+    return MoveFileEx(wide(from), wide(to), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+#else
+    return rename(from, to);
+#endif
+}
+
+
 /* Remove incomplete PUT staging files, and short-body targets only if this PUT created them. */
 static void discardFilePut(HttpStream *stream, FilePut *put)
 {
@@ -8871,8 +9333,9 @@ static void startFileHandler(HttpQueue *q)
     HttpStream   *stream;
     HttpTx       *tx;
     HttpRx       *rx;
-    HttpPacket   *packet;
+    HttpRange    *range;
     HttpFillProc fill;
+    int          rc;
 
     stream = q->stream;
     tx = stream->tx;
@@ -8914,15 +9377,27 @@ static void startFileHandler(HttpQueue *q)
 #else
             fill = readFileData;
 #endif
-            packet = httpCreateEntityPacket(0, tx->entityLength, fill);
+            if (tx->outputRanges && (rc = httpResolveRanges(stream, tx->entityLength)) != 0) {
+                if (rc < 0) {
+                    //  An unsatisfiable range set has been answered with 416
+                    return;
+                }
+                /*
+                    Read only the bytes the ranges name, not the whole file. The range filter is told the data is
+                    pre-selected.
+                 */
+                for (range = tx->outputRanges; range; range = range->next) {
+                    httpPutPacket(q, httpCreateEntityPacket(range->start, range->end - range->start, fill));
+                }
+                tx->flags |= HTTP_TX_RANGES_SELECTED;
+                tx->rangePos = tx->outputRanges->start;
 
-            /*
-                Set the content length if not chunking and not using ranges
-             */
-            if (!tx->outputRanges && tx->chunkSize < 0) {
-                tx->length = tx->entityLength;
+            } else {
+                if (!tx->outputRanges && tx->chunkSize < 0) {
+                    tx->length = tx->entityLength;
+                }
+                httpPutPacket(q, httpCreateEntityPacket(0, tx->entityLength, fill));
             }
-            httpPutPacket(q, packet);
         }
     } else {
         httpFinalizeOutput(stream);
@@ -8965,16 +9440,17 @@ static void incomingFile(HttpQueue *q, HttpPacket *packet)
             q->queueData = 0;
             mprCloseFile(put->file);
             put->file = 0;
-            if (rx->remainingContent > 0) {
+            /*
+                HTTP/1 counts the declared body down in remainingContent. HTTP/2 leaves it HTTP_UNLIMITED and delivers
+                the end packet once the DATA frames match content-length.
+             */
+            if ((stream->net->protocol < 2 && rx->remainingContent > 0) || put->remaining > 0) {
                 discardFilePut(stream, put);
                 httpError(stream, HTTP_CODE_BAD_REQUEST, "Insufficient content for PUT request");
                 return;
             }
             if (put->stagingPath) {
-#if ME_WIN_LIKE
-                mprDeletePath(tx->filename);
-#endif
-                if (rename(put->stagingPath, tx->filename) < 0) {
+                if (replaceFile(put->stagingPath, tx->filename) < 0) {
                     discardFilePut(stream, put);
                     httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot PUT to %s", tx->filename);
                     return;
@@ -8995,7 +9471,15 @@ static void incomingFile(HttpQueue *q, HttpPacket *packet)
     } else if (put) {
         buf = packet->content;
         len = mprGetBufLength(buf);
+        if (put->remaining >= 0 && len > put->remaining) {
+            //  RFC 9110 14.4: the body of a ranged PUT is exactly the bytes its Content-Range names
+            httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "PUT body exceeds its Content-Range");
+            return;
+        }
         if (len > 0) {
+            if (put->remaining > 0) {
+                put->remaining -= len;
+            }
             if (mprWriteFile(put->file, mprGetBufStart(buf), len) != len) {
                 httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot PUT to %s", tx->filename);
             }
@@ -9024,17 +9508,23 @@ static void outgoingFileService(HttpQueue *q)
     tx = stream->tx;
 
     /*
-        The queue will contain a dummy entity packet which holds the position from which to read in the file.
+        The queue will contain one dummy entity packet per read window, each holding the file position to read from.
         If the downstream queue is full, the data packet will be put onto the queue ahead of the entity packet.
         When EOF, and END packet will be added to the queue via httpFinalizeOutput which will then be sent.
      */
     for (packet = q->first; packet; packet = q->first) {
+        /*
+            A failed downstream write can complete the request and close the file from within httpPutPacketToNext
+         */
+        if (stream->state >= HTTP_STATE_COMPLETE || (packet->fill && !tx->file)) {
+            return;
+        }
         if (packet->fill) {
             size = min(packet->esize, q->packetSize);
             size = min(size, q->nextQ->packetSize);
             if (size > 0) {
                 data = httpCreateDataPacket(size);
-                if ((nbytes = readFileData(q, data, tx->filePos, size)) < 0) {
+                if ((nbytes = readFileData(q, data, packet->epos, size)) < 0) {
                     httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot read document");
                     return;
                 }
@@ -9241,10 +9731,16 @@ static void startPutRequest(HttpQueue *q)
         httpError(stream, HTTP_CODE_RANGE_NOT_SATISFIABLE, "Content-Range start beyond the current resource size");
         return;
     }
+    // An input range holds the first and last byte positions, both inclusive
+    if (range && stream->rx->length >= 0 && stream->rx->length != range->end - range->start + 1) {
+        httpError(stream, HTTP_CODE_BAD_REQUEST, "PUT body length does not match its Content-Range");
+        return;
+    }
     if ((put = mprAllocObj(FilePut, manageFilePut)) == 0) {
         httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot create the put URI");
         return;
     }
+    put->remaining = range ? range->end - range->start + 1 : -1;
     path = tx->filename;
     if (range) {
         //  Update in place without truncating untouched bytes on a short body.
@@ -9324,29 +9820,56 @@ static void handleDeleteRequest(HttpQueue *q)
 }
 
 
+/*
+    Preserve segment separators when encoding the decoded path for a new request target.
+ */
+static cchar *encodePath(cchar *path)
+{
+    static cchar hex[] = "0123456789ABCDEF";
+    MprBuf       *buf;
+    cchar        *cp;
+    uchar        c;
+
+    buf = mprCreateBuf(slen(path) * 3 + 1, -1);
+    for (cp = path; (c = (uchar) *cp) != 0; cp++) {
+        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/') {
+            mprPutCharToBuf(buf, (char) c);
+        } else {
+            mprPutCharToBuf(buf, '%');
+            mprPutCharToBuf(buf, hex[c >> 4]);
+            mprPutCharToBuf(buf, hex[c & 0xf]);
+        }
+    }
+    mprAddNullToBuf(buf);
+    return mprGetBufStart(buf);
+}
+
+
+/*
+    Redirect a directory to its trailing slash, or serve its index. The canonical path decides, as the raw target may
+    spell the directory with %2F, dot segments or repeated slashes.
+ */
 PUBLIC int httpHandleDirectory(HttpStream *stream)
 {
     HttpRx    *rx;
     HttpTx    *tx;
     HttpRoute *route;
     HttpUri   *req;
-    cchar     *index, *pathInfo, *path;
+    cchar     *index, *pathInfo, *path, *canonical;
     int       next;
 
     rx = stream->rx;
     tx = stream->tx;
     req = rx->parsedUri;
     route = rx->route;
+    //  The external path: the prefix a prefix route stripped, then the canonical path
+    canonical = sjoin(rx->scriptName ? rx->scriptName : "", rx->pathInfo, NULL);
 
-    /*
-        Manage requests for directories
-     */
-    if (!sends(req->path, "/")) {
-        /*
-           Append "/" and do an external redirect. Use the original request URI. Use httpFormatUri to preserve query.
-         */
+    if (!sends(canonical, "/")) {
+        //  Redirect to the canonical directory with a trailing slash, preserving the query
         httpRedirectUri(stream, HTTP_CODE_MOVED_PERMANENTLY,
-                        httpFormatUri(0, 0, 0, sjoin(req->path, "/", NULL), req->reference, req->query, 0));
+                        httpFormatUri(0, 0, 0, sjoin(encodePath(canonical), "/", NULL), req->reference, req->query,
+                                      0));
         return HTTP_ROUTE_OK;
     }
     if (route->indexes) {
@@ -9371,9 +9894,9 @@ PUBLIC int httpHandleDirectory(HttpStream *stream)
             path = 0;
         }
         if (path) {
-            pathInfo = sjoin(req->path, index, NULL);
-            if (httpSetUri(stream, httpFormatUri(req->scheme, req->host, req->port, pathInfo, req->reference,
-                                                 req->query, 0)) < 0) {
+            //  Reroute on the path alone: the host is already in rx->hostHeader
+            pathInfo = sjoin(encodePath(canonical), index, NULL);
+            if (httpSetUri(stream, httpFormatUri(0, 0, 0, pathInfo, req->reference, req->query, 0)) < 0) {
                 mprLog("error http", 0, "Cannot handle directory \"%s\"", pathInfo);
                 return HTTP_ROUTE_REJECT;
             }
@@ -10130,6 +10653,7 @@ PUBLIC MprKeyValue *httpGetPackedHeader(HttpHeaderTable *headers, int index)
 
 /********************************** Forwards **********************************/
 
+static bool atEndOfFields(MprBuf *buf);
 static cchar *eatBlankLines(HttpQueue *q, HttpPacket *packet);
 static HttpStream *findStream1(HttpQueue *q);
 static char *getToken(HttpPacket *packet, cchar *delim, int validation);
@@ -10139,11 +10663,15 @@ static void incomingHttp1Service(HttpQueue *q);
 static void outgoingHttp1(HttpQueue *q, HttpPacket *packet);
 static void outgoingHttp1Service(HttpQueue *q);
 static void parseFields(HttpQueue *q, HttpPacket *packet);
+static HttpPacket *detachHeaderBody(HttpPacket *header);
 static bool parseHeaders1(HttpQueue *q, HttpPacket *packet);
 static void parseRequestLine(HttpQueue *q, HttpPacket *packet);
+static void parseRequestTokens(HttpQueue *q, HttpPacket *packet);
 static void parseResponseLine(HttpQueue *q, HttpPacket *packet);
 static bool parseTransferEncoding(HttpQueue *q, HttpPacket *packet);
+static bool skipInterimResponse(HttpStream *stream, HttpPacket *packet);
 static char *validateToken(char *token, char *endToken, int validation);
+static bool hasPipelinedExcess(HttpStream *stream, HttpPacket *packet);
 
 /*
     Header fields that RFC 9110 defines as accepting exactly one field line. The header hash is caseless and
@@ -10214,12 +10742,23 @@ static void incomingHttp1Service(HttpQueue *q)
                 mprRemoveRoot(packet);
                 return;
             }
+            if (stream->state < HTTP_STATE_PARSED && !stream->error) {
+                //  An interim response was discarded: the final response follows in the remaining bytes
+                if (httpGetPacketLength(packet) > 0) {
+                    httpPutBackPacket(q, packet);
+                }
+                mprRemoveRoot(packet);
+                continue;
+            }
             if (httpGetPacketLength(packet) == 0) {
                 mprRemoveRoot(packet);
                 continue;
             }
+            mprRemoveRoot(packet);
+            packet = detachHeaderBody(packet);
+        } else {
+            mprRemoveRoot(packet);
         }
-        mprRemoveRoot(packet);
 
         if (!httpWillQueueAcceptPacket(q, stream->inputq, packet)) {
             httpPutBackPacket(q, packet);
@@ -10304,6 +10843,20 @@ static bool parseHeaders1(HttpQueue *q, HttpPacket *packet)
 }
 
 
+/*
+    Move the body bytes that arrived with the headers into a packet of their own. The header packet buffer holds the
+    parsed header strings, so it must not be compacted, reused or sent down the pipeline.
+ */
+static HttpPacket *detachHeaderBody(HttpPacket *header)
+{
+    HttpPacket *body;
+
+    body = httpClonePacket(header);
+    mprAdjustBufStart(header->content, httpGetPacketLength(header));
+    return body;
+}
+
+
 static bool gotHeaders(HttpQueue *q, HttpPacket *packet)
 {
     HttpStream *stream;
@@ -10363,8 +10916,41 @@ static cchar *absoluteAuthority(cchar *uri)
 }
 
 
-/* Parse METHOD URL HTTP/1.X once all headers are buffered; return true on success. */
+/*
+    Keep a bounded copy of a request line refused before its method and URI are stored, for the access log. The token
+    parser replaces each delimiting space with a NUL, which is restored here.
+ */
 static void parseRequestLine(HttpQueue *q, HttpPacket *packet)
+{
+    HttpRx  *rx;
+    char    *line, *cp, *end;
+    ssize   len;
+
+    rx = q->stream->rx;
+    line = mprGetBufStart(packet->content);
+    len = mprGetBufLength(packet->content);
+    if ((end = sncontains(line, "\r\n", len)) != 0) {
+        len = end - line;
+    }
+    len = min(len, ME_HTTP_REJECTED_LINE);
+    parseRequestTokens(q, packet);
+
+    if (q->stream->error && (!rx->method || !rx->uri)) {
+        cp = mprAlloc(len + 1);
+        memcpy(cp, line, len);
+        cp[len] = '\0';
+        for (end = cp; end < &cp[len]; end++) {
+            if (*end == '\0') {
+                *end = ' ';
+            }
+        }
+        rx->rejectedLine = cp;
+    }
+}
+
+
+/* Parse METHOD URL HTTP/1.X once all headers are buffered */
+static void parseRequestTokens(HttpQueue *q, HttpPacket *packet)
 {
     HttpStream *stream;
     HttpRx     *rx;
@@ -10377,16 +10963,13 @@ static void parseRequestLine(HttpQueue *q, HttpPacket *packet)
     rx = stream->rx;
     limits = stream->limits;
 
-    /*
-        RFC 9112 3: request-line = method SP request-target SP HTTP-version CRLF. Exactly one SP, and the
-        method is a token of RFC 9110 tchar.
-     */
+    // RFC 9112 3: exactly one SP between tokens, and the method is a token of tchar
     method = getToken(packet, " ", TOKEN_WORD | TOKEN_STRICT);
     if (method == NULL || *method == '\0' || !httpIsValidMethod(method)) {
         httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad HTTP request. Bad method");
         return;
     }
-    rx->originalMethod = rx->method = supper(method);
+    rx->originalMethod = rx->method = sclone(method);
     httpParseMethod(stream);
 
     uri = getToken(packet, " ", TOKEN_URI | TOKEN_STRICT);
@@ -10414,12 +10997,10 @@ static void parseRequestLine(HttpQueue *q, HttpPacket *packet)
         httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad HTTP request. Empty protocol");
         return;
     }
-    rx->protocol = protocol = supper(protocol);
-    if (smatch(protocol, "HTTP/1.0") || *protocol == 0) {
-        if (rx->flags & (HTTP_POST | HTTP_PUT)) {
-            rx->remainingContent = HTTP_UNLIMITED;
-            rx->needInputPipeline = 1;
-        }
+    //  RFC 9112 2.3: the version is case-sensitive
+    rx->protocol = protocol = sclone(protocol);
+    if (smatch(protocol, "HTTP/1.0")) {
+        //  RFC 9112 6.3: a request without Content-Length has no body, HTTP/1.0 included
         stream->net->protocol = 0;
     } else if (strcmp(protocol, "HTTP/1.1") != 0) {
         httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_NOT_ACCEPTABLE, "Unsupported HTTP protocol");
@@ -10494,6 +11075,15 @@ static void parseResponseLine(HttpQueue *q, HttpPacket *packet)
 
 
 /*
+    True if the buffer starts with the empty line (CRLF) that ends the header section
+ */
+static bool atEndOfFields(MprBuf *buf)
+{
+    return mprGetBufLength(buf) >= 2 && buf->start[0] == '\r' && buf->start[1] == '\n';
+}
+
+
+/*
     Parse the header fields and return a following body packet if present.
     Return zero on errors.
  */
@@ -10511,7 +11101,8 @@ static void parseFields(HttpQueue *q, HttpPacket *packet)
     limits = stream->limits;
     seen = 0;
 
-    for (count = 0; mprGetBufLength(packet->content) > 0 && packet->content->start[0] != '\r' && !stream->error;
+    //  Only an empty line ends the section. A line starting with a bare CR is a malformed field (RFC 9112 2.2).
+    for (count = 0; mprGetBufLength(packet->content) > 0 && !atEndOfFields(packet->content) && !stream->error;
          count++) {
         if (count >= limits->headerMax) {
             httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Too many headers");
@@ -10542,19 +11133,79 @@ static void parseFields(HttpQueue *q, HttpPacket *packet)
             mprAddKey(rx->headers, key, sclone(value));
         }
     }
-    /*
-        If there were no headers, there will be no trailing ...
-     */
-    if (mprGetBufLength(packet->content) < 2) {
+    if (!stream->error && !atEndOfFields(packet->content)) {
         httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad header format");
+        return;
+    }
+    if (stream->error) {
+        //  A rejected message has no framing to decide and no body to accept: the error response closes the connection
+        return;
+    }
+    if (skipInterimResponse(stream, packet)) {
+        return;
+    }
+    //  RFC 9112 3.2: an HTTP/1.1 request without a Host field is invalid, unless the target carries the authority
+    if (httpServerStream(stream) && stream->net->protocol == 1 && !rx->absoluteTarget && !stream->error &&
+        !httpGetHeader(stream, "host")) {
+        httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Missing Host header");
         return;
     }
     if (!parseTransferEncoding(q, packet)) {
         return;
     }
-    if (rx->status != HTTP_CODE_CONTINUE) {
-        httpSetState(stream, HTTP_STATE_PARSED);
+    if (httpServerStream(stream) && hasPipelinedExcess(stream, packet)) {
+        //  Cancel keep-alive before the state machine runs the handler so the response announces the close
+        stream->keepAliveCount = 0;
     }
+    httpSetState(stream, HTTP_STATE_PARSED);
+}
+
+
+/*
+    RFC 9110 15.2: discard a 1xx response other than 101 and reset the parsed response so the final response is parsed
+    next. Return true if an interim response was discarded.
+ */
+static bool skipInterimResponse(HttpStream *stream, HttpPacket *packet)
+{
+    HttpRx *rx;
+
+    rx = stream->rx;
+    if (httpServerStream(stream) || stream->error || rx->status < HTTP_CODE_CONTINUE || rx->status >= HTTP_CODE_OK ||
+        rx->status == HTTP_CODE_SWITCHING) {
+        return 0;
+    }
+    mprAdjustBufStart(packet->content, 2);
+    rx->headers = mprCreateHash(HTTP_SMALL_HASH_SIZE, MPR_HASH_CASELESS | MPR_HASH_STABLE);
+    rx->headerPacket = 0;
+    rx->status = 0;
+    rx->statusMessage = 0;
+    return 1;
+}
+
+
+/*
+    Test if the packet holds bytes beyond the declared request body. Those are a pipelined request, which is
+    unsupported: the chunk filter drops them and the connection closes after this response. A chunked body is delimited
+    by the chunk filter.
+ */
+static bool hasPipelinedExcess(HttpStream *stream, HttpPacket *packet)
+{
+    HttpRx *rx;
+    cchar  *value;
+    int64  length;
+
+    rx = stream->rx;
+    if (rx->chunkState != HTTP_CHUNK_UNCHUNKED) {
+        return 0;
+    }
+    if ((value = httpGetHeader(stream, "content-length")) != 0) {
+        if (httpParseDigits(value, &length) < 0) {
+            return 0;
+        }
+    } else {
+        length = 0;
+    }
+    return httpGetPacketLength(packet) > length;
 }
 
 
@@ -10700,10 +11351,8 @@ static char *validateToken(char *token, char *endToken, int validation)
         while (isWhite(*token)) {
             token++;
         }
-        for (t = token; *t; t++) {
-            if (!isprint((uchar) * t)) {
-                return NULL;
-            }
+        if (!httpIsFieldValue(token)) {
+            return NULL;
         }
     } else if (validation == TOKEN_URI) {
         if (!httpValidUriChars(token)) {
@@ -10766,13 +11415,11 @@ PUBLIC void httpCreateHeaders1(HttpQueue *q, HttpPacket *packet)
         mprPutStringToBuf(buf, tx->method);
         mprPutCharToBuf(buf, ' ');
         if (http->proxyHost && *http->proxyHost) {
-            if (parsedUri->query && *parsedUri->query) {
-                mprPutToBuf(buf, "http://%s:%d%s?%s %s", http->proxyHost, http->proxyPort,
-                            parsedUri->path, parsedUri->query, httpGetProtocol(stream->net));
-            } else {
-                mprPutToBuf(buf, "http://%s:%d%s %s", http->proxyHost, http->proxyPort, parsedUri->path,
-                            httpGetProtocol(stream->net));
-            }
+            //  RFC 9112 3.2.2: a proxied request uses the absolute-form naming the origin
+            mprPutStringToBuf(buf, httpFormatUri(parsedUri->scheme, parsedUri->host, parsedUri->port, parsedUri->path,
+                                                 NULL, parsedUri->query, HTTP_COMPLETE_URI));
+            mprPutCharToBuf(buf, ' ');
+            mprPutStringToBuf(buf, httpGetProtocol(stream->net));
         } else {
             if (parsedUri->query && *parsedUri->query) {
                 mprPutToBuf(buf, "%s?%s %s", parsedUri->path, parsedUri->query, httpGetProtocol(stream->net));
@@ -10785,7 +11432,7 @@ PUBLIC void httpCreateHeaders1(HttpQueue *q, HttpPacket *packet)
     }
     mprPutStringToBuf(buf, "\r\n");
 
-    if (httpTracing(q->net)) {
+    if (stream->trace->level > 0) {
         if (httpServerStream(stream)) {
             httpLogStream(stream, "tx.http.status", "result", "@%s %d %s",
                           httpGetProtocol(stream->net), tx->status, httpLookupStatus(tx->status));
@@ -10815,9 +11462,10 @@ PUBLIC void httpCreateHeaders1(HttpQueue *q, HttpPacket *packet)
         kp = mprGetNextKey(stream->tx->headers, kp);
     }
     /*
-        By omitting the "\r\n" delimiter after the headers, chunks can emit "\r\nSize\r\n" as a single chunk delimiter
+        By omitting the "\r\n" delimiter after the headers, chunks can emit "\r\nSize\r\n" as a single chunk delimiter.
+        A response without a body has no chunks to supply it.
      */
-    if (tx->chunkSize <= 0) {
+    if (tx->chunkSize <= 0 || (tx->flags & HTTP_TX_NO_BODY)) {
         mprPutStringToBuf(buf, "\r\n");
     }
     tx->headerSize = mprGetBufLength(buf);
@@ -10840,6 +11488,9 @@ static HttpStream *findStream1(HttpQueue *q)
         stream = q->stream;
     }
     stream->lastActivity = stream->net->lastActivity;
+    if (!stream->parseStarted) {
+        stream->parseStarted = stream->http->now;
+    }
     return stream;
 }
 
@@ -10909,12 +11560,14 @@ typedef void (*FrameHandler)(HttpQueue *q, HttpPacket *packet);
 static bool addHeaderToSet(HttpStream *stream, cchar *key, cchar *value);
 static int setState(HttpStream *stream, int event);
 static void closeNetworkWhenDone(HttpQueue *q);
+static bool hasActiveH2Streams(HttpNet *net);
 static bool excessiveResetRate(HttpQueue *q);
 static HttpFrame *createFrame(HttpQueue *q, HttpPacket *packet, int type, int flags, int streamID);
 static int decodeInt(HttpPacket *packet, uint prefix);
 static HttpPacket *defineFrame(HttpQueue *q, HttpPacket *packet, int type, uchar flags, int stream);
 static void definePseudoHeaders(HttpStream *stream, HttpPacket *packet);
 static void encodeHeader(HttpStream *stream, HttpPacket *packet, cchar *key, cchar *value);
+static void encodeHeaders(HttpStream *stream, HttpPacket *packet);
 static void encodeInt(HttpPacket *packet, uint prefix, uint bits, uint value);
 static void encodeTableSizeUpdate(HttpHeaderTable *table, HttpPacket *packet);
 static void encodeString(HttpPacket *packet, cchar *src, uint lower);
@@ -10948,6 +11601,7 @@ static ssize resizePacket(HttpQueue *q, ssize max, HttpPacket *packet);
 static void restartSuspendedStreams(HttpNet *net);
 static void sendFrame(HttpQueue *q, HttpPacket *packet);
 static void sendGoAway(HttpQueue *q, int status, cchar *fmt, ...) PRINTF_ATTRIBUTE(3, 4);
+static void sendHeaderBlock(HttpQueue *q, HttpStream *stream, HttpPacket *block);
 static void sendPreface(HttpQueue *q);
 static void sendReset(HttpQueue *q, HttpStream *stream, int status, cchar *fmt, ...) PRINTF_ATTRIBUTE(4, 5);
 static void sendSettings(HttpQueue *q);
@@ -11121,7 +11775,7 @@ static void incomingHttp2(HttpQueue *q, HttpPacket *packet)
         Process frames until can process no more. Initially will be only one packet, but the frame handlers
         may split packets as required and put back the tail for processing here.
      */
-    for (done = 0, packet = httpGetPacket(q); packet && !net->receivedGoaway; packet = httpGetPacket(q)) {
+    for (done = 0, packet = httpGetPacket(q); packet; packet = httpGetPacket(q)) {
 
         if ((frame = parseFrame(q, packet, &done)) != 0) {
             net->frame = frame;
@@ -11226,8 +11880,8 @@ static void outgoingHttp2Service(HttpQueue *q)
                 resizePacket(net->outputq, net->outputq->window, packet);
             }
 
-            if (net->receivedGoaway && (net->lastStreamID && stream->streamID >= net->lastStreamID)) {
-                /* Network is being closed. Continue to process existing streams but accept no new streams */
+            if (stream->h2State == H2_GONE) {
+                //  Refused by a GOAWAY
                 continue;
             }
             if (stream->disconnect) {
@@ -11243,7 +11897,10 @@ static void outgoingHttp2Service(HttpQueue *q)
             }
             assert(net->outputq->window > 0);
 
-            if (packet) {
+            if (packet && (packet->flags & HTTP_PACKET_HEADER)) {
+                sendHeaderBlock(q, stream, packet);
+
+            } else if (packet) {
                 flags = getFrameFlags(q, packet);
                 if (flags & HTTP2_END_STREAM_FLAG) {
                     if (setState(stream, E2_TX_END) == H2_ERR) {
@@ -11251,14 +11908,7 @@ static void outgoingHttp2Service(HttpQueue *q)
                         break;
                     }
                 }
-                if (packet->flags & HTTP_PACKET_HEADER) {
-                    if (stream->tx->startedHeader) {
-                        packet->type = HTTP2_CONT_FRAME;
-                    } else {
-                        packet->type = HTTP2_HEADERS_FRAME;
-                        stream->tx->startedHeader = 1;
-                    }
-                } else if (packet->flags & (HTTP_PACKET_DATA | HTTP_PACKET_END)) {
+                if (packet->flags & (HTTP_PACKET_DATA | HTTP_PACKET_END)) {
                     packet->type = HTTP2_DATA_FRAME;
                 }
                 frame = defineFrame(q, packet, packet->type, flags, stream->streamID);
@@ -11286,9 +11936,8 @@ static void outgoingHttp2Service(HttpQueue *q)
 
 
 /*
-    Determine if this is the last packet in the stream. If packet is END, or if packet is data and the next packet is
-       END,
-    or packet is header and it is followed by NOT a header.
+    Determine if this is the last packet in the stream. If packet is END, or if packet is data and the next packet of
+    the same stream is END.
  */
 static void setLastPacket(HttpQueue *q, HttpPacket *packet)
 {
@@ -11297,10 +11946,35 @@ static void setLastPacket(HttpQueue *q, HttpPacket *packet)
 
     next = q->first;
     last = (
-        (packet->flags & HTTP_PACKET_HEADER && !(!next || next->flags & HTTP_PACKET_HEADER)) ||
-        (packet->flags & HTTP_PACKET_DATA && next && next->flags & HTTP_PACKET_END) ||
+        (packet->flags & HTTP_PACKET_DATA && next && next->stream == packet->stream && next->flags & HTTP_PACKET_END) ||
         (packet->flags & HTTP_PACKET_END));
     packet->last = last;
+}
+
+
+/*
+    Encode a header packet and send its block as a HEADERS frame and CONTINUATION frames. The block is encoded here
+    because the HPACK table is shared by all streams, so blocks must be encoded in wire order. No other frame may
+    separate the frames of a block (RFC 9113 4.3).
+ */
+static void sendHeaderBlock(HttpQueue *q, HttpStream *stream, HttpPacket *block)
+{
+    HttpPacket *tail;
+    ssize      max;
+    int        flags, type;
+
+    max = q->net->outputq->packetSize;
+    encodeHeaders(stream, block);
+
+    for (type = HTTP2_HEADERS_FRAME; block; type = HTTP2_CONT_FRAME, block = tail) {
+        tail = 0;
+        if (httpGetPacketLength(block) > max && (tail = httpSplitPacket(block, max)) == 0) {
+            /* Memory error - centrally reported */
+            return;
+        }
+        flags = tail ? 0 : HTTP2_END_HEADERS_FLAG;
+        sendFrame(q, defineFrame(q, block, type, flags, stream->streamID));
+    }
 }
 
 
@@ -11319,10 +11993,7 @@ static int getFrameFlags(HttpQueue *q, HttpPacket *packet)
     tx = stream->tx;
     flags = 0;
 
-    if (packet->flags & HTTP_PACKET_HEADER && packet->last) {
-        flags |= HTTP2_END_HEADERS_FLAG;
-
-    } else if (packet->flags & HTTP_PACKET_DATA && packet->last) {
+    if (packet->flags & HTTP_PACKET_DATA && packet->last) {
         flags |= HTTP2_END_STREAM_FLAG;
         tx->allDataSent = 1;
 
@@ -11375,7 +12046,8 @@ PUBLIC void httpFinalizeHttp2Stream(HttpStream *stream)
 
 
 /*
-    Close the network connection on errors of if instructed to go away.
+    Close the network connection on errors or once the streams a received GOAWAY left running have finished.
+    The connection is closed after the final GOAWAY is flushed (httpServiceNet).
  */
 static void closeNetworkWhenDone(HttpQueue *q)
 {
@@ -11393,10 +12065,24 @@ static void closeNetworkWhenDone(HttpQueue *q)
                 /* This ensures a recall on the netConnector IOEvent handler */
                 mprDisconnectSocket(net->sock);
             }
-        } else {
-            sendGoAway(net->socketq, HTTP2_PROTOCOL_ERROR, "Closing network");
+        } else if (!hasActiveH2Streams(net)) {
+            sendGoAway(net->socketq, HTTP2_NO_ERROR, "Closing network");
         }
     }
+}
+
+
+static bool hasActiveH2Streams(HttpNet *net)
+{
+    HttpStream *stream;
+    int        next;
+
+    for (ITERATE_ITEMS(net->streams, stream, next)) {
+        if (!stream->destroyed && stream->h2State < H2_CLOSED) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void logIncomingPacket(HttpQueue *q, HttpPacket *packet, ssize payloadLen, int type, int streamID, int flags)
@@ -11467,12 +12153,6 @@ static HttpFrame *parseFrame(HttpQueue *q, HttpPacket *packet, int *done)
         sendGoAway(q, HTTP2_FRAME_SIZE_ERROR, "Bad frame size %zd vs %zd", payloadLen, q->packetSize);
         return 0;
     }
-    if (net->sentGoaway && net->lastStreamID && streamID >= net->lastStreamID) {
-        logIncomingPacket(q, packet, payloadLen, type, streamID, flags);
-        /* Network is being closed. Continue to process existing streams but accept no new streams */
-        return 0;
-    }
-
     /*
         Split data for a following frame and put back on the queue for later servicing.
      */
@@ -11495,6 +12175,10 @@ static HttpFrame *parseFrame(HttpQueue *q, HttpPacket *packet, int *done)
         }
         httpPutBackPacket(q, tail);
         buf = packet->content;
+    }
+    if (net->sentGoaway && streamID > net->lastStreamID) {
+        /* Network is being closed. Continue to process streams up to the last stream, but accept no new streams */
+        return 0;
     }
     return createFrame(q, packet, type, flags, streamID);
 }
@@ -11522,12 +12206,14 @@ static HttpFrame *createFrame(HttpQueue *q, HttpPacket *packet, int type, int fl
 
     stream = frame->stream = findStream(net, streamID);
 
+    //  RFC 9113 6.10: an open header block admits only the CONTINUATION frames that complete it
+    if (net->headerStreamID && (type != HTTP2_CONT_FRAME || streamID != net->headerStreamID)) {
+        sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Frame type %d, stream %d inside the header block of stream %d", type,
+                   streamID, net->headerStreamID);
+        return 0;
+    }
     if (frame->type < 0 || frame->type >= HTTP2_MAX_FRAME) {
-        //  Must ignore invalid or unknown frame types except when parsing headers
-        if (net->parsingHeaders) {
-            sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Invalid frame while parsing headers type %d, stream %d", frame->type,
-                       frame->streamID);
-        }
+        //  Must ignore invalid or unknown frame types
         return 0;
     }
     if (stream) {
@@ -11535,17 +12221,14 @@ static HttpFrame *createFrame(HttpQueue *q, HttpPacket *packet, int type, int fl
             invalidState(net, stream, type);
             return 0;
 
-        } else if (flags & HTTP2_END_STREAM_FLAG && type != HTTP2_HEADERS_FRAME && type != HTTP2_CONT_FRAME) {
+        } else if (type == HTTP2_DATA_FRAME && flags & HTTP2_END_STREAM_FLAG) {
+            //  RFC 9113 6: only DATA and HEADERS define END_STREAM. The flag bits of other frames are ignored.
             stream->rx->endStream = 1;
             state = setState(stream, E2_END);
             if (state == H2_ERR) {
                 invalidState(net, stream, E2_END);
                 return 0;
             }
-        }
-        if (net->parsingHeaders && type != HTTP2_CONT_FRAME) {
-            invalidState(net, stream, type);
-            return 0;
         }
     }
     return frame;
@@ -11609,7 +12292,7 @@ static void parseSettingsFrame(HttpQueue *q, HttpPacket *packet)
                 return;
             }
             // The wire value is unsigned and may exceed INT_MAX: clamp before it is stored in an int
-            limits->txStreamsMax = (value > (uint) limits->streamsMax) ? limits->streamsMax : (int) value;
+            net->peerStreamsMax = (value > (uint) limits->streamsMax) ? limits->streamsMax : (int) value;
             break;
 
         case HTTP2_INIT_WINDOW_SIZE_SETTING:
@@ -11685,7 +12368,7 @@ static void parseHeaderFrame(HttpQueue *q, HttpPacket *packet)
     HttpStream *stream;
     HttpFrame  *frame;
     MprBuf     *buf;
-    bool       padded, priority;
+    bool       isHeaders, padded, priority;
     ssize      size, payloadLen;
     int        value, padLen;
 
@@ -11693,8 +12376,11 @@ static void parseHeaderFrame(HttpQueue *q, HttpPacket *packet)
     buf = packet->content;
     frame = packet->data;
     stream = frame->stream;
-    padded = frame->flags & HTTP2_PADDED_FLAG;
-    priority = frame->flags & HTTP2_PRIORITY_FLAG;
+
+    //  RFC 9113 6.10: a CONTINUATION frame defines only END_HEADERS. Its other flag bits are ignored.
+    isHeaders = frame->type == HTTP2_HEADERS_FRAME;
+    padded = isHeaders && (frame->flags & HTTP2_PADDED_FLAG);
+    priority = isHeaders && (frame->flags & HTTP2_PRIORITY_FLAG);
 
     size = 0;
     if (padded) {
@@ -11704,15 +12390,16 @@ static void parseHeaderFrame(HttpQueue *q, HttpPacket *packet)
         /* dependency + weight */
         size += sizeof(uint32) + 1;
     }
+    //  RFC 9113 6.2, 6.10: the field block fragment may be empty
     payloadLen = mprGetBufLength(buf);
-    if (payloadLen <= size) {
+    if (payloadLen < size) {
         sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Incorrect header length");
         return;
     }
     if (padded) {
         padLen = (int) mprGetCharFromBuf(buf);
-        // The padding must leave room for the priority fields the flags promised as well as the header block
-        if (padLen >= (payloadLen - size)) {
+        // The padding must leave room for the priority fields the flags promised
+        if (padLen > (payloadLen - size)) {
             sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Incorrect padding length");
             return;
         }
@@ -11735,28 +12422,30 @@ static void parseHeaderFrame(HttpQueue *q, HttpPacket *packet)
             invalidState(net, stream, frame->type);
             return;
         }
-        if (frame->flags & HTTP2_END_STREAM_FLAG) {
-            /*
-                Replicate here from parseFrame because parseFrame did not have the stream
-             */
-            if (setState(stream, E2_END) == H2_ERR) {
-                invalidState(net, stream, E2_END);
-                return;
-            }
-            stream->rx->endStream = 1;
-
-        } else if (stream->state > HTTP_STATE_PARSED) {
-            //  Trailer must have end stream
-            sendGoAway(net->socketq, HTTP2_PROTOCOL_ERROR, "Trailer headers must have end stream");
-            return;
-        }
-        if (frame->type == HTTP2_CONT_FRAME && !net->parsingHeaders) {
+        if (!isHeaders && !net->headerStreamID) {
             sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Unexpected continue frame");
             return;
         }
-        net->parsingHeaders = 1;
+        if (isHeaders) {
+            if (frame->flags & HTTP2_END_STREAM_FLAG) {
+                /*
+                    Replicate here from parseFrame because parseFrame did not have the stream
+                 */
+                if (setState(stream, E2_END) == H2_ERR) {
+                    invalidState(net, stream, E2_END);
+                    return;
+                }
+                stream->rx->endStream = 1;
+
+            } else if (stream->state > HTTP_STATE_PARSED) {
+                //  Trailer must have end stream
+                sendGoAway(net->socketq, HTTP2_PROTOCOL_ERROR, "Trailer headers must have end stream");
+                return;
+            }
+        }
+        net->headerStreamID = frame->streamID;
         if (frame->flags & HTTP2_END_HEADERS_FLAG) {
-            net->parsingHeaders = 0;
+            net->headerStreamID = 0;
             parseHeaders2(q, stream);
         }
         /*
@@ -11794,15 +12483,20 @@ static void parseHeaders2(HttpQueue *q, HttpStream *stream)
     HttpNet    *net;
     HttpPacket *packet;
     HttpRx     *rx;
-    bool       rejected;
+    bool       rejected, trailer;
 
     net = stream->net;
     rx = stream->rx;
     packet = rx->headerPacket;
 
+    /*
+        A header block after the request or response headers is a trailer section (RFC 9110 6.5.1). Decode it only to
+        keep the HPACK table in step; its fields are not merged into the header section.
+     */
+    trailer = stream->state >= HTTP_STATE_PARSED;
     rejected = 0;
     while (httpGetPacketLength(packet) > 0 && !net->sentGoaway) {
-        if (!parseHeader(q, stream, packet, rejected)) {
+        if (!parseHeader(q, stream, packet, rejected || trailer)) {
             /*
                 Mark the error to prevent routing, but finish HPACK decoding to keep the peer's table synchronized.
              */
@@ -11818,9 +12512,23 @@ static void parseHeaders2(HttpQueue *q, HttpStream *stream)
         sendReset(q, stream, HTTP2_STREAM_CLOSED, "Cannot parse headers");
         return;
     }
+    if (trailer) {
+        if (rx->endStream) {
+            if (isBodyShort(stream)) {
+                sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Data content vs content-length mismatch");
+                return;
+            }
+            httpAddInputEndPacket(stream, stream->inputq);
+        }
+        return;
+    }
     if (httpIsServer(net) && !rejected) {
         if (!rx->method || !rx->scheme || !rx->uri) {
             sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Missing :method, :path or :scheme in request headers");
+            return;
+        }
+        if (smatch(rx->uri, "*") && !smatch(rx->method, "OPTIONS")) {
+            sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Asterisk :path requires the OPTIONS method");
             return;
         }
     }
@@ -12036,7 +12744,8 @@ static bool addHeaderToSet(HttpStream *stream, cchar *key, cchar *value)
                     sendGoAway(net->socketq, HTTP2_PROTOCOL_ERROR, "Invalid or duplicate :method in headers");
                     return 0;
                 } else {
-                    rx->originalMethod = rx->method = supper(value);
+                    //  RFC 9110 9.1: the method is case-sensitive, as HTTP/1 treats it
+                    rx->originalMethod = rx->method = sclone(value);
                     httpParseMethod(stream);
                 }
 
@@ -12046,7 +12755,8 @@ static bool addHeaderToSet(HttpStream *stream, cchar *key, cchar *value)
                     return 0;
                 } else {
                     len = slen(value);
-                    if (*value == '\0') {
+                    if (*value == '\0' || (*value != '/' && !smatch(value, "*"))) {
+                        //  RFC 9113 8.3.1: origin-form, or "*" for OPTIONS
                         sendGoAway(net->socketq, HTTP2_PROTOCOL_ERROR, "Bad request path");
                         return 0;
                     } else if (len >= limits->uriSize) {
@@ -12127,7 +12837,11 @@ static bool addHeaderToSet(HttpStream *stream, cchar *key, cchar *value)
                 return 0;
             }
             rx->http2ContentLength = length;
-            // Record the declared length for CGI and FastCGI.
+            /*
+                One declared length for every consumer, as for HTTP/1: rx->length. Framing stays with the DATA frames,
+                so rx->remainingContent is not set here.
+             */
+            rx->length = length;
             rx->contentLength = sclone(value);
         } else {
             if (httpSingularField(key) >= 0 && mprLookupKey(rx->headers, key)) {
@@ -12142,8 +12856,8 @@ static bool addHeaderToSet(HttpStream *stream, cchar *key, cchar *value)
 
 
 /*
-    Require lowercase token names (optional pseudo-header colon), no CR/LF, and no edge whitespace in values (RFC
-    9113 8.2.1). Decoders reject NUL.
+    Require lowercase token names (optional pseudo-header colon), RFC 9110 field values with no control characters (the
+    same test HTTP/1 applies), and no edge whitespace in values (RFC 9113 8.2.1). Decoders reject NUL.
  */
 static bool validateHeader(cchar *key, cchar *value)
 {
@@ -12167,12 +12881,9 @@ static bool validateHeader(cchar *key, cchar *value)
         mprLog("info http", 5, "Invalid character 0x%02x in header name", c);
         return 0;
     }
-    for (cp = (uchar*) value; *cp; cp++) {
-        c = *cp;
-        if (c == '\n' || c == '\r') {
-            mprLog("info http", 5, "Invalid character 0x%02x in header value", c);
-            return 0;
-        }
+    if (!httpIsFieldValue(value)) {
+        mprLog("info http", 5, "Invalid control character in header value");
+        return 0;
     }
     len = slen(value);
     if (len > 0 && (value[0] == ' ' || value[0] == '\t' || value[len - 1] == ' ' || value[len - 1] == '\t')) {
@@ -12234,7 +12945,7 @@ static void parsePriorityFrame(HttpQueue *q, HttpPacket *packet)
     frame = packet->data;
 
     //  Firefox sends priority before stream allocated (has streamID)
-    if (/* !stream || */ q->net->parsingHeaders || httpGetPacketLength(packet) != HTTP2_PRIORITY_SIZE) {
+    if (/* !stream || */ httpGetPacketLength(packet) != HTTP2_PRIORITY_SIZE) {
         sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Bad priority frame");
         return;
     }
@@ -12284,8 +12995,8 @@ static void parsePingFrame(HttpQueue *q, HttpPacket *packet)
         return;
     }
     /*
-        6.7: a ping payload is always 8 octets. Any other length is a connection error, and echoing it
-        back would emit a malformed ping ack of that same wrong length.
+        A ping payload is always 8 octets (RFC 9113 6.7). Any other length is a connection error; echoing it would emit
+        a malformed ack.
      */
     if (httpGetPacketLength(packet) != HTTP2_PING_SIZE) {
         sendGoAway(q, HTTP2_FRAME_SIZE_ERROR, "Bad ping frame size");
@@ -12317,13 +13028,12 @@ static void parseResetFrame(HttpQueue *q, HttpPacket *packet)
         return;
     }
     if (!stream) {
-        if (frame->streamID >= q->net->lastStreamID) {
-            //  Reset on an idle stream
+        /*
+            RFC 9113 5.1: a reset for a closed stream is ignored. RST_STREAM is never answered with RST_STREAM (5.4.2).
+            Only a reset on an idle stream is an error.
+         */
+        if (frame->streamID > q->net->lastStreamID) {
             sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Bad reset frame");
-        } else {
-            packet = httpCreatePacket(HTTP2_RESET_SIZE);
-            mprPutUint32ToBuf(packet->content, HTTP2_STREAM_CLOSED);
-            sendFrame(q, defineFrame(q, packet, HTTP2_RESET_FRAME, 0, frame->streamID));
         }
         return;
     }
@@ -12356,8 +13066,7 @@ static void parseGoAwayFrame(HttpQueue *q, HttpPacket *packet)
     buf = packet->content;
 
     /*
-        6.8: the last stream id and error code are mandatory, so anything shorter is not a goaway.
-        Without this a truncated frame reads as a goaway naming stream 0, which resets every stream.
+        GOAWAY carries a last stream id and an error code (RFC 9113 6.8), so anything shorter is malformed.
      */
     if (httpGetPacketLength(packet) < HTTP2_GOAWAY_SIZE) {
         sendGoAway(q, HTTP2_FRAME_SIZE_ERROR, "Bad goaway frame size");
@@ -12373,9 +13082,14 @@ static void parseGoAwayFrame(HttpQueue *q, HttpPacket *packet)
     httpLogNet(net, "rx.http2", "context", "msg:Receive GoAway. %s, error:%d, lastStream:%d", msg, error,
                lastStreamID);
 
+    /*
+        The last stream id names the highest stream this endpoint opened that the peer will process. Streams the peer
+        opened finish normally.
+     */
     for (ITERATE_ITEMS(net->streams, stream, next)) {
-        if (stream->streamID > lastStreamID) {
-            resetStream(stream, "Stream reset by peer", HTTP2_REFUSED_STREAM);
+        if (!stream->peerCreated && stream->streamID > lastStreamID) {
+            resetStream(stream, "Stream refused by peer", HTTP2_REFUSED_STREAM);
+            setState(stream, E2_GOAWAY);
         }
     }
 }
@@ -12395,8 +13109,7 @@ static void parseWindowFrame(HttpQueue *q, HttpPacket *packet)
     net = q->net;
     frame = packet->data;
     /*
-        6.9: the window increment is a fixed 4 octets. A short payload would otherwise read as an
-        increment of zero and be reported as the wrong kind of error.
+        The window increment is a fixed 4 octets (RFC 9113 6.9). A short payload must not read as an increment of zero.
      */
     if (httpGetPacketLength(packet) != HTTP2_WINDOW_SIZE) {
         sendGoAway(q, HTTP2_FRAME_SIZE_ERROR, "Bad window frame size");
@@ -12418,7 +13131,8 @@ static void parseWindowFrame(HttpQueue *q, HttpPacket *packet)
         }
     } else {
         if (frame->streamID) {
-            if (frame->streamID >= net->lastStreamID) {
+            //  A stream numbered up to the last opened one has existed; only a higher one is idle
+            if (frame->streamID > net->lastStreamID) {
                 sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Bad window frame");
             } else {
                 //  Ignore window frames for recent streams that have been closed
@@ -12444,7 +13158,7 @@ static void parseDataFrame(HttpQueue *q, HttpPacket *packet)
     HttpStream *stream;
     HttpLimits *limits;
     MprBuf     *buf;
-    ssize      len, padLen, payloadLen;
+    ssize      len, padLen;
     int        padded;
 
     net = q->net;
@@ -12457,18 +13171,23 @@ static void parseDataFrame(HttpQueue *q, HttpPacket *packet)
         sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Received data frame without stream");
         return;
     }
+    /*
+        RFC 9113 6.9: flow control charges the whole payload, the pad length octet and padding included
+     */
+    len = httpGetPacketLength(packet);
     padded = frame->flags & HTTP2_PADDED_FLAG;
     if (padded) {
-        payloadLen = mprGetBufLength(buf);
+        if (len < 1) {
+            sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Padded data frame has no padding length");
+            return;
+        }
         padLen = (int) mprGetCharFromBuf(buf);
-        if (padLen >= payloadLen) {
+        if (padLen >= len) {
             sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Incorrect padding length");
             return;
         }
         mprAdjustBufEnd(buf, -padLen);
     }
-    len = httpGetPacketLength(packet);
-
     processDataFrame(q, packet);
 
     /*
@@ -12550,10 +13269,7 @@ static void processDataFrame(HttpQueue *q, HttpPacket *packet)
         sendGoAway(q->net->socketq, HTTP2_PROTOCOL_ERROR, "Data content vs content-length mismatch");
         return;
     }
-    /*
-        HTTP/2 does not populate rx->length, so the declared-length test in processParsed() cannot apply here.
-        This is where the cumulative body limits are enforced for HTTP/2.
-     */
+    //  The declared length was checked by processParsed(). The bytes actually received are bounded here.
     if (!httpCheckBodySize(stream, len)) {
         return;
     }
@@ -12736,14 +13452,14 @@ static void sendWindowFrame(HttpQueue *q, int streamID, ssize inc)
 
 
 /*
-    Populate the HTTP headers as a HTTP/2 header packet in the given packet
-    This is called from the tailFilter and the packet is then split into packetSize chunks and passed to outgoingHttp2.
-    There, the relevant HTTP/2 packet type is assigned HTTP2_HEADERS_FRAME or HTTP2_CONT_FRAME.
+    Define the response or request headers as an HTTP/2 header packet. This is called from the tailFilter. The packet
+    carries a snapshot of the headers and is HPACK encoded only when its frames are sent (see sendHeaderBlock).
  */
 PUBLIC void httpCreateHeaders2(HttpQueue *q, HttpPacket *packet)
 {
     HttpStream *stream;
     HttpTx     *tx;
+    MprHash    *headers;
     MprKey     *kp;
 
     assert(packet->flags == HTTP_PACKET_HEADER);
@@ -12757,7 +13473,7 @@ PUBLIC void httpCreateHeaders2(HttpQueue *q, HttpPacket *packet)
 
     httpPrepareHeaders(stream);
     definePseudoHeaders(stream, packet);
-    if (httpTracing(q->net)) {
+    if (stream->trace->level > 0) {
         if (httpServerStream(stream)) {
             httpLogStream(stream, "tx.http2", "result", "@%s %d %s\n",
                           httpGetProtocol(stream->net), tx->status, httpLookupStatus(tx->status));
@@ -12768,16 +13484,36 @@ PUBLIC void httpCreateHeaders2(HttpQueue *q, HttpPacket *packet)
             httpLogStream(stream, "tx.http2", "headers", "@%s", httpTraceHeaders(stream->tx->headers));
         }
     }
+    headers = mprCreateHash(HTTP_SMALL_HASH_SIZE, MPR_HASH_CASELESS | MPR_HASH_STABLE);
+    for (ITERATE_KEYS(tx->headers, kp)) {
+        mprAddDuplicateKey(headers, kp->key, kp->data);
+    }
+    packet->data = headers;
+    tx->flags |= HTTP_TX_HEADERS_CREATED;
+}
+
+
+/*
+    HPACK encode the header snapshot of a header packet into the packet content. Blocks must be encoded in the order
+    their frames are sent.
+ */
+static void encodeHeaders(HttpStream *stream, HttpPacket *packet)
+{
+    MprHash *headers;
+    MprKey  *kp;
+
+    headers = packet->data;
+    packet->data = 0;
 
     encodeTableSizeUpdate(stream->net->txHeaders, packet);
 
     /*
         Not emitting any padding, dependencies or weights.
      */
-    for (ITERATE_KEYS(tx->headers, kp)) {
+    for (ITERATE_KEYS(headers, kp)) {
         if (kp->key[0] == ':') {
             if (smatch(kp->key, ":status")) {
-                switch (tx->status) {
+                switch (stoi(kp->data)) {
                 case 200:
                     encodeInt(packet, httpSetPrefix(7), 7, HTTP2_STATUS_200); break;
                 case 204:
@@ -12816,12 +13552,11 @@ PUBLIC void httpCreateHeaders2(HttpQueue *q, HttpPacket *packet)
             }
         }
     }
-    for (ITERATE_KEYS(tx->headers, kp)) {
+    for (ITERATE_KEYS(headers, kp)) {
         if (kp->key[0] != ':') {
             encodeHeader(stream, packet, kp->key, kp->data);
         }
     }
-    tx->flags |= HTTP_TX_HEADERS_CREATED;
 }
 
 
@@ -12832,34 +13567,27 @@ static void definePseudoHeaders(HttpStream *stream, HttpPacket *packet)
 {
     HttpUri *parsedUri;
     HttpTx  *tx;
-    Http    *http;
     cchar   *authority, *path;
 
-    http = stream->http;
     tx = stream->tx;
 
     if (httpServerStream(stream)) {
         httpAddHeaderString(stream, ":status", itos(tx->status));
 
     } else {
-        authority = stream->rx->hostHeader ? stream->rx->hostHeader : stream->ip;
+        //  RFC 9113 8.3.1: the client's Host header is sent as :authority instead
+        authority = httpGetTxHeader(stream, "Host");
+        httpRemoveHeader(stream, "Host");
         httpAddHeaderString(stream, ":method", tx->method);
         httpAddHeaderString(stream, ":scheme", stream->secure ? "https" : "http");
         httpAddHeaderString(stream, ":authority", authority);
 
+        //  RFC 9113 8.3.1: :path is origin-form, also through a proxy. :authority names the target.
         parsedUri = tx->parsedUri;
-        if (http->proxyHost && *http->proxyHost) {
-            if (parsedUri->query && *parsedUri->query) {
-                path = sfmt("http://%s:%d%s?%s", http->proxyHost, http->proxyPort, parsedUri->path, parsedUri->query);
-            } else {
-                path = sfmt("http://%s:%d%s", http->proxyHost, http->proxyPort, parsedUri->path);
-            }
+        if (parsedUri->query && *parsedUri->query) {
+            path = sfmt("%s?%s", parsedUri->path, parsedUri->query);
         } else {
-            if (parsedUri->query && *parsedUri->query) {
-                path = sfmt("%s?%s", parsedUri->path, parsedUri->query);
-            } else {
-                path = parsedUri->path;
-            }
+            path = parsedUri->path;
         }
         httpAddHeaderString(stream, ":path", path);
     }
@@ -13145,7 +13873,7 @@ static HttpStream *getStream(HttpQueue *q, HttpPacket *packet)
     if (!stream) {
         /*
             A client never accepts a stream the peer opens and a continuation never opens one. The undecoded block
-            desynchronizes HPACK, requiring a connection error (RFC 9113 4.3).
+            desynchronizes HPACK: connection error (RFC 9113 4.3).
          */
         sendGoAway(q, HTTP2_PROTOCOL_ERROR, "Headers frame on unknown stream");
         return 0;
@@ -13274,7 +14002,7 @@ static void sendGoAway(HttpQueue *q, int status, cchar *fmt, ...)
             setState(stream, E2_GOAWAY);
         }
     }
-    net->parsingHeaders = 0;
+    net->headerStreamID = 0;
     net->sentGoaway = 1;
 }
 
@@ -14968,6 +15696,53 @@ PUBLIC void httpAddCounters()
 }
 
 
+typedef struct SuppressDefense {
+    MprTicks suppressUntil;
+} SuppressDefense;
+
+/*
+    Test and start the suppression window of a defense for one trigger (the monitored counter and the client), so the
+    same client tripping the same monitor again within the window is suppressed. Expired windows are removed. Monitors
+    run on timer workers and may name the same defense, so the table is accessed under the Http lock.
+ */
+static bool isSuppressed(Http *http, HttpDefense *defense, MprHash *args)
+{
+    SuppressDefense *sd;
+    MprKey          *kp;
+    MprList         *expired;
+    cchar           *key, *name;
+    bool            suppressed;
+    int             next;
+
+    key = sfmt("%s %s", (cchar*) mprLookupKey(args, "COUNTER"), (cchar*) mprLookupKey(args, "IP"));
+    suppressed = 0;
+    lock(http);
+    if (!defense->suppress) {
+        defense->suppress = mprCreateHash(0, 0);
+    }
+    expired = 0;
+    for (ITERATE_KEYS(defense->suppress, kp)) {
+        if (((SuppressDefense*) kp->data)->suppressUntil <= http->now) {
+            if (!expired) {
+                expired = mprCreateList(0, 0);
+            }
+            mprAddItem(expired, kp->key);
+        }
+    }
+    for (ITERATE_ITEMS(expired, name, next)) {
+        mprRemoveKey(defense->suppress, name);
+    }
+    if ((sd = mprLookupKey(defense->suppress, key)) != 0) {
+        suppressed = 1;
+    } else if ((sd = mprAllocStruct(SuppressDefense)) != 0) {
+        sd->suppressUntil = http->now + defense->suppressPeriod;
+        mprAddKey(defense->suppress, key, sd);
+    }
+    unlock(http);
+    return suppressed;
+}
+
+
 static void invokeDefenses(HttpMonitor *monitor, MprHash *args)
 {
     Http           *http;
@@ -14989,27 +15764,8 @@ static void invokeDefenses(HttpMonitor *monitor, MprHash *args)
         }
         mprBlendHash(args, extra);
 
-        if (defense->suppressPeriod) {
-            typedef struct SuppressDefense {
-                MprTicks suppressUntil;
-            } SuppressDefense;
-
-            SuppressDefense *sd;
-            cchar           *str = mprHashToString(args, "");
-            if (!defense->suppress) {
-                defense->suppress = mprCreateHash(0, 0);
-            }
-            if ((sd = mprLookupKey(defense->suppress, str)) != 0) {
-                if (sd->suppressUntil > http->now) {
-                    continue;
-                }
-                sd->suppressUntil = http->now + defense->suppressPeriod;
-            } else {
-                if ((sd = mprAllocStruct(SuppressDefense)) != 0) {
-                    mprAddKey(defense->suppress, str, sd);
-                }
-                sd->suppressUntil = http->now + defense->suppressPeriod;
-            }
+        if (defense->suppressPeriod && isSuppressed(http, defense, args)) {
+            continue;
         }
         httpLog(http->trace, "monitor.defense.invoke", "context", "defense:%s, remedy:%s", defense->name,
                 defense->remedy);
@@ -15020,7 +15776,11 @@ static void invokeDefenses(HttpMonitor *monitor, MprHash *args)
 }
 
 
-static void checkCounter(HttpMonitor *monitor, HttpCounter *counter, cchar *ip)
+/*
+    Check a counter value against the monitor limit. The value is a copy, independent of the client address record,
+    which may be pruned while a remedy yields.
+ */
+static void checkCounter(HttpMonitor *monitor, uint64 value, cchar *ip)
 {
     MprHash *args;
     cchar   *address, *msg, *subject;
@@ -15031,15 +15791,15 @@ static void checkCounter(HttpMonitor *monitor, HttpCounter *counter, cchar *ip)
     address = ip ? sfmt(" %s", ip) : "";
 
     if (monitor->expr == '>') {
-        if (counter->value > monitor->limit) {
+        if (value > monitor->limit) {
             msg = sfmt("Monitor%s for \"%s\". Value %lld per %lld secs exceeds limit of %lld.",
-                       address, monitor->counterName, counter->value, period, monitor->limit);
+                       address, monitor->counterName, value, period, monitor->limit);
         }
 
     } else if (monitor->expr == '<') {
-        if (counter->value < monitor->limit) {
+        if (value < monitor->limit) {
             msg = sfmt("Monitor%s for \"%s\". Value %lld per %lld secs outside limit of %lld.",
-                       address, monitor->counterName, counter->value, period, monitor->limit);
+                       address, monitor->counterName, value, period, monitor->limit);
         }
     }
     if (msg) {
@@ -15049,7 +15809,7 @@ static void checkCounter(HttpMonitor *monitor, HttpCounter *counter, cchar *ip)
         args = mprDeserialize(
             sfmt(
                 "{ COUNTER: '%s', DATE: '%s', IP: '%s', LIMIT: %lld, MESSAGE: '%s', PERIOD: %lld, SUBJECT: '%s', VALUE: %lld }",
-                monitor->counterName, mprGetDate(NULL), ip, monitor->limit, msg, period, subject, counter->value));
+                monitor->counterName, mprGetDate(NULL), ip, monitor->limit, msg, period, subject, value));
         if (!args) {
             // Remedies add to the arguments, so they always get a table
             args = mprCreateHash(0, 0);
@@ -15061,7 +15821,6 @@ static void checkCounter(HttpMonitor *monitor, HttpCounter *counter, cchar *ip)
         invokeDefenses(monitor, args);
         mprRemoveRoot(args);
     }
-    counter->value = 0;
 }
 
 
@@ -15099,47 +15858,47 @@ static void checkMonitor(HttpMonitor *monitor, MprEvent *event)
 {
     Http        *http;
     HttpAddress *address;
-    HttpCounter c, *counter;
+    MprHash     *values;
     MprKey      *kp;
 
     http = HTTP;
     http->now = mprGetTicks();
 
     if (monitor->counterIndex == HTTP_COUNTER_MEMORY) {
-        memset(&c, 0, sizeof(HttpCounter));
-        c.value = mprGetMem();
-        checkCounter(monitor, &c, NULL);
+        checkCounter(monitor, (uint64) mprGetMem(), NULL);
 
     } else if (monitor->counterIndex == HTTP_COUNTER_ACTIVE_PROCESSES) {
-        memset(&c, 0, sizeof(HttpCounter));
-        c.value = mprGetListLength(MPR->cmdService->cmds);
-        checkCounter(monitor, &c, NULL);
+        checkCounter(monitor, (uint64) mprGetListLength(MPR->cmdService->cmds), NULL);
 
     } else if (monitor->counterIndex == HTTP_COUNTER_ACTIVE_CLIENTS) {
-        memset(&c, 0, sizeof(HttpCounter));
-        c.value = mprGetHashLength(http->addresses);
-        checkCounter(monitor, &c, NULL);
+        checkCounter(monitor, (uint64) mprGetHashLength(http->addresses), NULL);
 
     } else {
         /*
-            Check the monitor for each active client address
+            Take each client's count under the lock, resetting rate counters, then check the copies. Remedies may
+            yield, and the service timer may prune an address and the collector free it before the remedy returns.
          */
+        values = mprCreateHash(0, 0);
+        mprAddRoot(values);
         lock(http->addresses);
         for (ITERATE_KEY_DATA(http->addresses, kp, address)) {
-            counter = &address->counters[monitor->counterIndex];
-
-            /*
-                WARNING: this may allow new addresses to be added or stale addresses to be removed.
-                Regardless, because GC is paused, iterating is safe.
-             */
-            unlock(http->addresses);
-            checkCounter(monitor, counter, kp->key);
-            lock(http->addresses);
+            if (monitor->counterIndex < address->ncounters) {
+                mprAddKey(values, kp->key, itos((int64) address->counters[monitor->counterIndex].value));
+                //  Active counts are live gauges read by the per-client limit checks. Only rate counters restart.
+                if (monitor->counterIndex != HTTP_COUNTER_ACTIVE_CONNECTIONS &&
+                    monitor->counterIndex != HTTP_COUNTER_ACTIVE_REQUESTS) {
+                    address->counters[monitor->counterIndex].value = 0;
+                }
+            }
         }
         if (mprGetHashLength(http->addresses) == 0) {
             stopMonitors();
         }
         unlock(http->addresses);
+        for (ITERATE_KEYS(values, kp)) {
+            checkCounter(monitor, (uint64) stoi(kp->data), kp->key);
+        }
+        mprRemoveRoot(values);
         httpPruneMonitors();
     }
 }
@@ -15414,6 +16173,10 @@ PUBLIC int httpAddDefense(cchar *name, cchar *remedy, cchar *remedyArgs)
     if (!remedy) {
         remedy = mprLookupKey(args, "REMEDY");
     }
+    if (!remedy || !mprLookupKey(http->remedies, remedy)) {
+        mprLog("error http monitor", 0, "Defense \"%s\" names an unknown remedy \"%s\"", name, remedy ? remedy : "");
+        return MPR_ERR_BAD_ARGS;
+    }
     mprAddKey(http->defenses, name, createDefense(name, remedy, args));
     return 0;
 }
@@ -15435,6 +16198,10 @@ PUBLIC int httpAddDefenseFromJson(cchar *name, cchar *remedy, MprJson *jargs)
         if (smatch(arg->name, "remedy")) {
             remedy = arg->value;
         }
+    }
+    if (!remedy || !mprLookupKey(http->remedies, remedy)) {
+        mprLog("error http monitor", 0, "Defense \"%s\" names an unknown remedy \"%s\"", name, remedy ? remedy : "");
+        return MPR_ERR_BAD_ARGS;
     }
     mprAddKey(http->defenses, name, createDefense(name, remedy, args));
     return 0;
@@ -15488,7 +16255,10 @@ PUBLIC int httpBanClient(cchar *ip, MprTicks period, int status, cchar *msg)
     MprTicks    banUntil;
 
     http = HTTP;
+    // Hold the table lock during lookup: the accept path and service timer can modify the address table
+    lock(http->addresses);
     if ((address = mprLookupKey(http->addresses, ip)) == 0) {
+        unlock(http->addresses);
         mprLog("error http monitor", 1, "Cannot find client %s to ban", ip);
         return MPR_ERR_CANT_FIND;
     }
@@ -15501,6 +16271,7 @@ PUBLIC int httpBanClient(cchar *ip, MprTicks period, int status, cchar *msg)
         address->banMsg = sclone(msg);
     }
     address->banStatus = status;
+    unlock(http->addresses);
     return 0;
 }
 
@@ -15591,6 +16362,8 @@ static void delayRemedy(MprHash *args)
 
     http = HTTP;
     if ((ip = mprLookupKey(args, "IP")) != 0) {
+        //  See httpBanClient: the table is shared with the accept path and the service timer
+        lock(http->addresses);
         if ((address = mprLookupKey(http->addresses, ip)) != 0) {
             delayUntil = http->now + lookupTicks(args, "PERIOD", ME_HTTP_DELAY_PERIOD);
             address->delayUntil = max(delayUntil, address->delayUntil);
@@ -15598,6 +16371,7 @@ static void delayRemedy(MprHash *args)
             address->delay = max(delay, address->delay);
             httpLog(http->trace, "monitor.delay.start", "context", "client:%s, delay:%d", ip, address->delay);
         }
+        unlock(http->addresses);
     }
 }
 
@@ -15751,7 +16525,7 @@ PUBLIC HttpNet *httpCreateNet(MprDispatcher *dispatcher, HttpEndpoint *endpoint,
     net->http = http;
     net->callback = http->netCallback;
     net->endpoint = endpoint;
-    net->lastActivity = http->now = mprGetTicks();
+    net->started = net->lastActivity = net->lastStreamActivity = http->now = mprGetTicks();
     net->ioCallback = httpIOEvent;
     net->protocol = -1;
 
@@ -15797,6 +16571,7 @@ PUBLIC HttpNet *httpCreateNet(MprDispatcher *dispatcher, HttpEndpoint *endpoint,
         net->txHeaders = createHeaderTable(HTTP2_TABLE_SIZE);
         net->http2 = HTTP->http2;
         net->window = HTTP2_MIN_WINDOW;
+        net->peerStreamsMax = net->limits->txStreamsMax;
     }
 #endif
 
@@ -16048,6 +16823,7 @@ PUBLIC void httpAddStream(HttpNet *net, HttpStream *stream)
         mprAddItem(net->streams, stream);
     }
     stream->net = net;
+    net->lastStreamActivity = net->http->now;
     if (net->protocol < 2) {
         net->stream = stream;
     }
@@ -16057,6 +16833,7 @@ PUBLIC void httpAddStream(HttpNet *net, HttpStream *stream)
 PUBLIC void httpRemoveStream(HttpNet *net, HttpStream *stream)
 {
     mprRemoveItem(net->streams, stream);
+    net->lastStreamActivity = net->http->now;
     if (net->protocol < 2) {
         net->stream = NULL;
     }
@@ -16192,7 +16969,7 @@ PUBLIC void httpSetNetEof(HttpNet *net)
         (net->callback)(net, HTTP_NET_EOF);
     }
     if (net->protocol == 0 && net->stream) {
-        httpAddInputEndPacket(net->stream, net->stream->inputq);
+        httpAddInputEndAtEof(net->stream, net->stream->inputq);
     }
 }
 
@@ -16243,6 +17020,9 @@ static void netOutgoingService(HttpQueue *q);
 static HttpPacket *readPacket(HttpNet *net);
 static void resumeEvents(HttpNet *net, MprEvent *event);
 static int sleuthProtocol(HttpNet *net, HttpPacket *packet);
+#if !ME_HTTP_DEFENSE
+static int64 countClientConnections(Http *http, cchar *ip);
+#endif
 
 // Empty-line bytes tolerated before the request line when detecting the protocol
 
@@ -16262,6 +17042,26 @@ PUBLIC int httpOpenNetConnector()
     HTTP->netConnector = stage;
     return 0;
 }
+
+
+#if !ME_HTTP_DEFENSE
+static int64 countClientConnections(Http *http, cchar *ip)
+{
+    HttpNet *np;
+    int64   count;
+    int     next;
+
+    count = 0;
+    lock(http->networks);
+    for (ITERATE_ITEMS(http->networks, np, next)) {
+        if (np->ip && smatch(np->ip, ip)) {
+            count++;
+        }
+    }
+    unlock(http->networks);
+    return count;
+}
+#endif
 
 
 /*
@@ -16321,7 +17121,15 @@ PUBLIC HttpNet *httpAccept(HttpEndpoint *endpoint, MprEvent *event)
 #endif
 
     net->servicing = 1;
-    if ((value = httpMonitorNetEvent(net, HTTP_COUNTER_ACTIVE_CONNECTIONS, 1)) > limits->connectionsPerClientMax) {
+#if ME_HTTP_DEFENSE
+    value = httpMonitorNetEvent(net, HTTP_COUNTER_ACTIVE_CONNECTIONS, 1);
+#else
+    /*
+        Without the monitor address table, count active connections for this client directly.
+     */
+    value = countClientConnections(http, net->ip);
+#endif
+    if (value > limits->connectionsPerClientMax) {
         mprLog("net info", 1,
                "Connection denied for IP %s. Too many concurrent connections for client, active: %d, max: %d",
                net->ip, (int) (value - 1), limits->connectionsPerClientMax);
@@ -16402,7 +17210,7 @@ PUBLIC bool httpReadIO(HttpNet *net)
                        mprGetBufLength(packet->content) >= net->limits->headerSize) {
                 /*
                     Reject early NULs and oversized initial headers through the HTTP/1 parser so the client receives an
-                       error.
+                    error
                  */
                 httpSetNetProtocol(net, 1);
             }
@@ -16701,6 +17509,12 @@ static void freeNetPackets(HttpQueue *q, ssize written)
                 if (mprGetBufLength(packet->prefix) == 0) {
                     // Ensure the prefix is not resent if all the content is not sent
                     packet->prefix = 0;
+                } else {
+                    /*
+                        The frame header or chunk terminator is not yet written and the I/O vector still names its
+                        bytes. Keep the packet queued: the stream is not complete.
+                     */
+                    break;
                 }
             }
             if (stream) {
@@ -16824,19 +17638,20 @@ static int sleuthProtocol(HttpNet *net, HttpPacket *packet)
         return MPR_ERR_BAD_STATE;
     }
     /*
-        Detect the HTTP/2 preface here; let HTTP/1 parsing answer other versions. Close lines with no HTTP version.
+        Detect the HTTP/2 preface here and let HTTP/1 parsing answer other versions. The version is the token after the
+        last space of the line and is case-sensitive (RFC 9112 2.3). Close lines with no HTTP version.
      */
-    ver = strstr(start, "HTTP/");
-    if (ver == NULL || ver > eol) {
-        return MPR_ERR_BAD_STATE;
+    for (ver = eol; ver > start && ver[-1] != ' '; ver--) {
     }
-    ver += 5;
-    if (strncmp(ver, "2.", 2) == 0) {
+    len = eol - ver;
+    if (ver > start && len == 8 && strncmp(ver, "HTTP/2.0", 8) == 0) {
         protocol = 2;
-    } else if (strncmp(ver, "1.1", 3) == 0) {
+    } else if (ver > start && len == 8 && strncmp(ver, "HTTP/1.1", 8) == 0) {
         protocol = 1;
-    } else {
+    } else if (sncontains(start, "HTTP/", eol - start)) {
         protocol = 0;
+    } else {
+        return MPR_ERR_BAD_STATE;
     }
     if (protocol == 2 && (!net->http2 || ME_HTTP_HTTP2 == 0 || (!net->secure && !net->http->http2Cleartext))) {
         /*
@@ -16921,8 +17736,11 @@ static bool netBanned(HttpNet *net)
             /*
                 Defensive counter measure - go slow
              */
-            mprCreateLocalEvent(net->dispatcher, "delayConn", net->delay, resumeEvents, net, 0);
-            httpLogNet(net, "monitor.delay.stop", "context", "msg:Suspend I/O, client:%s", net->ip);
+            if (!net->delay) {
+                net->delay = address->delay;
+                mprCreateLocalEvent(net->dispatcher, "delayConn", net->delay, resumeEvents, net, 0);
+                httpLogNet(net, "monitor.delay.stop", "context", "msg:Suspend I/O, client:%s", net->ip);
+            }
             return 1;
         } else {
             address->delay = 0;
@@ -16967,7 +17785,15 @@ PUBLIC int httpGetNetEventMask(HttpNet *net)
     }
     if (net->protocol >= 2 || !stream || stream->state < HTTP_STATE_READY || stream->state == HTTP_STATE_COMPLETE ||
         mprSocketHasBufferedRead(sock) || mprSocketHandshaking(sock) || net->error) {
-        if (!(net->inputq->flags & HTTP_QUEUE_SUSPENDED)) {
+        /*
+            HTTP/2 control frame replies (PING, SETTINGS ACK, RST_STREAM) are queued without flow control. Stop reading
+            while the socket queue is full, or while the socket cannot take more output and a reply is queued, so a peer
+            that does not read cannot grow the heap. The count excludes frame headers held in packet->prefix. Reads
+            resume when the net events are re-enabled.
+         */
+        if (!(net->inputq->flags & HTTP_QUEUE_SUSPENDED) &&
+            !(net->protocol >= 2 && !net->error && ((net->socketq->count + net->ioCount) >= net->socketq->max ||
+            (net->writeBlocked && net->socketq->first)))) {
             eventMask |= MPR_READABLE;
         }
     }
@@ -16987,16 +17813,26 @@ PUBLIC void httpEnableNetEvents(HttpNet *net)
 }
 
 
-PUBLIC void httpSetupWaitHandler(HttpNet *net, int eventMask)
+/*
+    Returns MPR_ERR_CANT_CREATE when the socket cannot get a wait handler. The network is then put in error and serviced
+    once more, which closes it and, for an accepted connection, destroys it to release its descriptor and connection
+    slot.
+ */
+PUBLIC int httpSetupWaitHandler(HttpNet *net, int eventMask)
 {
     MprSocket *sp;
 
     if ((sp = net->sock) == 0) {
-        return;
+        return 0;
     }
     if (eventMask) {
         if (sp->handler == 0) {
-            mprAddSocketHandler(sp, eventMask, net->dispatcher, net->ioCallback, net, 0);
+            if (mprAddSocketHandler(sp, eventMask, net->dispatcher, net->ioCallback, net, 0) == 0) {
+                httpLogNet(net, "net.error", "error", "msg:Cannot create a wait handler for the connection");
+                net->error = 1;
+                mprCreateLocalEvent(net->dispatcher, "netNoHandler", 0, httpServiceNet, net, 0);
+                return MPR_ERR_CANT_CREATE;
+            }
         } else {
             mprSetSocketDispatcher(sp, net->dispatcher);
             mprEnableSocketEvents(sp, eventMask);
@@ -17008,6 +17844,7 @@ PUBLIC void httpSetupWaitHandler(HttpNet *net, int eventMask)
         mprWaitOn(sp->handler, eventMask);
     }
     net->eventMask = eventMask;
+    return 0;
 }
 
 
@@ -17384,10 +18221,10 @@ PUBLIC void httpPutPacket(HttpQueue *q, HttpPacket *packet)
 {
     assert(packet);
 
-    if (!packet->stream) {
-        packet->stream = q->stream;
-    }
     if (q && q->put) {
+        if (!packet->stream) {
+            packet->stream = q->stream;
+        }
         q->put(q, packet);
     } else {
         httpPutForService(q, packet, HTTP_SCHEDULE_QUEUE);
@@ -17602,6 +18439,9 @@ PUBLIC HttpPacket *httpSplitPacket(HttpPacket *orig, ssize offset)
 
 /********************************* Defines ************************************/
 
+#define PAM_GROUP_BUF_MIN 256           // Initial getgrgid_r buffer size
+#define PAM_GROUP_BUF_MAX 65536         // Largest getgrgid_r buffer before giving up on a group
+
 typedef struct {
     char *name;
     char *password;
@@ -17619,8 +18459,7 @@ static int pamChat(int msgCount, const struct pam_message **msg, struct pam_resp
 
 /*********************************** Code *************************************/
 /*
-    Verify with PAM; NULL passwords support auto-login. Attach users to the stream only, avoiding concurrent route-
-    cache mutation. Later requests use lookupUser.
+    Verify with PAM; NULL passwords support auto-login. Users attach to the stream only, not the route cache.
  */
 PUBLIC bool httpPamVerifyUser(HttpStream *stream, cchar *username, cchar *password)
 {
@@ -17663,15 +18502,39 @@ PUBLIC bool httpPamVerifyUser(HttpStream *stream, cchar *username, cchar *passwo
 
 
 /*
+    Return the name of a group or null. Uses the reentrant lookup as this runs on concurrent threads.
+ */
+static cchar *pamGroupName(Gid gid)
+{
+    struct group grp, *gp;
+    char         *buf;
+    ssize        size;
+    int          rc;
+
+    for (size = PAM_GROUP_BUF_MIN; size <= PAM_GROUP_BUF_MAX; size *= 2) {
+        buf = mprAlloc(size);
+        gp = 0;
+        if ((rc = getgrgid_r(gid, &grp, buf, size, &gp)) == 0) {
+            return gp ? sclone(gp->gr_name) : 0;
+        }
+        if (rc != ERANGE) {
+            break;
+        }
+    }
+    return 0;
+}
+
+
+/*
     Create a temporary user with abilities set to the groups of the system user. Also resolves the user for a
     request that is already authenticated, e.g. via a session.
  */
 PUBLIC HttpUser *httpPamLookupUser(HttpStream *stream, cchar *username)
 {
-    MprBuf       *abilities;
-    struct group *gp;
-    Gid          groups[32];
-    int          i, ngroups;
+    MprBuf *abilities;
+    cchar  *name;
+    Gid    groups[32];
+    int    i, ngroups;
 
     ngroups = sizeof(groups) / sizeof(Gid);
     if (getgrouplist(username, 99999, groups, &ngroups) < 0) {
@@ -17679,8 +18542,8 @@ PUBLIC HttpUser *httpPamLookupUser(HttpStream *stream, cchar *username)
     }
     abilities = mprCreateBuf(0, 0);
     for (i = 0; i < ngroups; i++) {
-        if ((gp = getgrgid(groups[i])) != 0) {
-            mprPutToBuf(abilities, "%s ", gp->gr_name);
+        if ((name = pamGroupName(groups[i])) != 0) {
+            mprPutToBuf(abilities, "%s ", name);
         }
     }
     mprAddNullToBuf(abilities);
@@ -18363,6 +19226,7 @@ static void processComplete(HttpStream *stream, MprEvent *event);
 static int processFinalized(HttpStream *stream);
 static int processFirst(HttpStream *stream);
 static void processHeaders(HttpStream *stream);
+static bool validHost(cchar *host);
 #if ME_COM_SSL
 static bool tlsPolicyDiffers(MprSsl *applied, MprSsl *required);
 #endif
@@ -18370,6 +19234,7 @@ static int processParsed(HttpStream *stream);
 static int processReady(HttpStream *stream);
 static void routeRequest(HttpStream *stream);
 static void checkBodyLimits(HttpStream *stream, MprOff length);
+static void checkParamCount(HttpStream *stream);
 static int sendContinue(HttpStream *stream);
 
 /*********************************** Code *************************************/
@@ -18499,8 +19364,8 @@ static int processFirst(HttpStream *stream)
         }
         if (mprIsMemoryOverLimit()) {
             /*
-                The memory limit is enforced by refusing work. Denying at accept alone would leave an
-                established connection free to keep driving requests past the limit, so refuse here too.
+                The memory limit is enforced by refusing work here too, as denying at accept alone would not stop
+                established connections
              */
             httpError(stream, HTTP_CLOSE | HTTP_CODE_SERVICE_UNAVAILABLE,
                       "Request denied for IP %s. Memory use %'zd exceeds the configured limit",
@@ -18681,8 +19546,7 @@ static void processHeaders(HttpStream *stream)
 
         case 'h':
             if (strcasecmp(key, "host") == 0) {
-                if ((int) strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.[]:")
-                    < (int) slen(value)) {
+                if (!validHost(value)) {
                     httpBadRequestError(stream, HTTP_CODE_BAD_REQUEST, "Bad host header");
                 } else if (!rx->absoluteTarget) {
                     // RFC 9112 3.2.2: with an absolute-form target the authority comes from the target
@@ -18811,7 +19675,8 @@ static void processHeaders(HttpStream *stream)
             break;
 
         case 'w':
-            if (strcasecmp(key, "www-authenticate") == 0) {
+            //  A response header: on a server stream it is client input and must not be parsed as credentials
+            if (strcasecmp(key, "www-authenticate") == 0 && !httpServerStream(stream)) {
                 cp = value;
                 while (*value && !isspace((uchar) * value)) {
                     value++;
@@ -18823,6 +19688,14 @@ static void processHeaders(HttpStream *stream)
                 rx->authDetails = sclone(value);
             }
             break;
+        }
+    }
+    if (httpServerStream(stream) && rx->absoluteTarget) {
+        // RFC 9112 3.2.2: the target authority replaces any Host field so every consumer sees the routed host
+        if (!validHost(rx->hostHeader)) {
+            httpBadRequestError(stream, HTTP_CODE_BAD_REQUEST, "Bad host in request target");
+        } else {
+            mprAddKey(rx->headers, "host", rx->hostHeader);
         }
     }
     if (httpServerStream(stream)) {
@@ -18861,6 +19734,13 @@ static void processHeaders(HttpStream *stream)
     if (net->protocol == 0 && !keepAliveHeader) {
         stream->keepAliveCount = 0;
     }
+}
+
+
+static bool validHost(cchar *host)
+{
+    return host && *host &&
+           strspn(host, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.[]:") == (size_t) slen(host);
 }
 
 
@@ -18918,6 +19798,9 @@ static int processParsed(HttpStream *stream)
             default-route limits until body-based routing completes, then apply their final route limits.
          */
         checkBodyLimits(stream, rx->length);
+        if (rx->route) {
+            checkParamCount(stream);
+        }
     } else if (rx->status == HTTP_CODE_SWITCHING && stream->upgraded) {
         //  After a 101 the connection is a tunnel: everything that follows belongs to the upgraded protocol
         rx->remainingContent = HTTP_UNLIMITED;
@@ -18990,6 +19873,7 @@ static int processReady(HttpStream *stream)
             routeRequest(stream);
             if (!routed && !stream->error) {
                 checkBodyLimits(stream, rx->bytesRead);
+                checkParamCount(stream);
             }
             httpStartHandler(stream);
         }
@@ -19069,9 +19953,9 @@ static void processComplete(HttpStream *stream, MprEvent *event)
     HTTP_NOTIFY(stream, HTTP_EVENT_DONE, 0);
 
     /*
-        Close if keep-alive is exhausted or was cancelled by HTTP_CLOSE or HTTP_ABORT. This matches the
-        Connection: close already announced in the response headers. HTTP/2 manages its own teardown.
-        RFC 9112 6.1 requires the connection be closed after a request is rejected over ambiguous framing.
+        Close if keep-alive is exhausted or was cancelled by HTTP_CLOSE or HTTP_ABORT, matching the Connection: close
+        already announced. HTTP/2 manages its own teardown. A request rejected over ambiguous framing must close the
+        connection (RFC 9112 6.1).
      */
     if (net->protocol == 0 || (net->protocol < 2 && stream->keepAliveCount <= 0)) {
         net->eof = 1;
@@ -19092,6 +19976,22 @@ static void checkBodyLimits(HttpStream *stream, MprOff length)
         limits->rxFormSize != HTTP_UNLIMITED) {
         httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
                        "Request form of %lld bytes is too big. Limit %lld", length, limits->rxFormSize);
+    }
+}
+
+
+/*
+    Parameters are parsed before routing under the default route's LimitRequestFormCount. Apply the selected route's
+    count once known. As for checkBodyLimits, a route can only lower the limit.
+ */
+static void checkParamCount(HttpStream *stream)
+{
+    int limit;
+
+    limit = stream->limits->rxFormCount;
+    if (!stream->error && limit != MAXINT && stream->rx->paramCount > limit) {
+        httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE, "Too many request parameters. Limit %d",
+                       limit);
     }
 }
 
@@ -19147,6 +20047,7 @@ static int prepErrorDoc(HttpStream *stream)
     HttpRx   *rx;
     HttpTx   *tx;
     HttpHost *host;
+    int      h2State, streamID;
 
     rx = stream->rx;
     tx = stream->tx;
@@ -19157,14 +20058,25 @@ static int prepErrorDoc(HttpStream *stream)
     }
     httpLogStream(stream, "tx.http.errordoc", "context", "location:%s, status:%d", tx->errorDocument, tx->status);
 
+    /*
+        The error document answers the same request, so on HTTP/2 it must go out on the same stream. The reset renumbers
+        the stream to zero and returns it to idle for HTTP/1 reuse; restore both.
+     */
+    streamID = stream->streamID;
+    h2State = stream->h2State;
     stream->state = HTTP_STATE_COMPLETE;
     httpResetServerStream(stream);
+    stream->streamID = streamID;
+    stream->h2State = h2State;
+    //  The failing request's body was consumed with it: the error document request has none
+    stream->rx->remainingContent = 0;
 
     //  The error document is served by the virtual host that matched the request
     stream->host = host;
     stream->rx->errorDoc = 1;
     stream->rx->headers = rx->headers;
-    stream->rx->method = rx->method;
+    /* An error document is a representation of the error: fetch it with a safe method, never the failing one */
+    stream->rx->method = sclone(smatch(rx->method, "HEAD") ? "HEAD" : "GET");
     stream->rx->originalMethod = rx->originalMethod;
     stream->rx->originalUri = rx->uri;
     stream->rx->uri = (char*) tx->errorDocument;
@@ -19372,8 +20284,9 @@ static void parseUri(HttpStream *stream)
 
 
 /*
-    Sends an 100 Continue response to the client. This bypasses the transmission pipeline, writing directly to the
-       socket.
+    Sends an 100 Continue response to an HTTP/1 client. This bypasses the transmission pipeline, writing directly to
+    the socket. An HTTP/2 connection carries only frames, so no interim response is written there: the client sends
+    its content when its expectation times out (RFC 9110 10.1.1).
  */
 static int sendContinue(HttpStream *stream)
 {
@@ -19382,6 +20295,9 @@ static int sendContinue(HttpStream *stream)
 
     assert(stream);
 
+    if (stream->net->protocol >= 2) {
+        return 0;
+    }
     if (!stream->tx->finalized && !stream->tx->bytesWritten) {
         response = sfmt("%s 100 Continue\r\n\r\n", httpGetProtocol(stream->net));
         mode = mprGetSocketBlockingMode(stream->sock);
@@ -20181,6 +21097,7 @@ static HttpPacket *createFinalRangePacket(HttpStream *stream);
 static void manageRange(HttpRange *range, int flags);
 static void outgoingRangeService(HttpQueue *q);
 static int fixRangeLength(HttpStream *stream, HttpQueue *q);
+static void nextRange(HttpTx *tx);
 static int matchRange(HttpStream *stream, HttpRoute *route, int dir);
 static void startRange(HttpQueue *q);
 
@@ -20351,7 +21268,8 @@ static HttpPacket *selectBytes(HttpQueue *q, HttpPacket *packet)
                 httpAdjustPacketStart(packet, (ssize) gap);
             }
             if (tx->rangePos >= range->end) {
-                range = tx->currentRange = range->next;
+                nextRange(tx);
+                range = tx->currentRange;
             }
             // Keep going and examine next range
 
@@ -20372,12 +21290,25 @@ static HttpPacket *selectBytes(HttpQueue *q, HttpPacket *packet)
             }
             tx->rangePos += count;
             if (tx->rangePos >= range->end) {
-                tx->currentRange = range->next;
+                nextRange(tx);
             }
             break;
         }
     }
     return packet;
+}
+
+
+/*
+    Advance to the next range. A handler that pre-selects the range bytes delivers them back to back, so resume at the
+    start of the next range rather than running through the gap.
+ */
+static void nextRange(HttpTx *tx)
+{
+    tx->currentRange = tx->currentRange->next;
+    if (tx->currentRange && (tx->flags & HTTP_TX_RANGES_SELECTED)) {
+        tx->rangePos = tx->currentRange->start;
+    }
 }
 
 
@@ -20436,14 +21367,13 @@ static void createRangeBoundary(HttpStream *stream)
 
 
 /*
-    Ensure all the range limits are within the entity size limits. Fixup negative ranges.
+    Determine the entity length and resolve the ranges against it.
  */
 static int fixRangeLength(HttpStream *stream, HttpQueue *q)
 {
-    HttpTx    *tx;
-    HttpRange *range;
-    MprOff    length, suffix;
-    cchar     *value;
+    HttpTx *tx;
+    MprOff length;
+    cchar  *value;
 
     tx = stream->tx;
     length = tx->entityLength ? tx->entityLength : tx->length;
@@ -20462,6 +21392,21 @@ static int fixRangeLength(HttpStream *stream, HttpQueue *q)
             return 0;
         }
     }
+    return httpResolveRanges(stream, length);
+}
+
+
+/*
+    Ensure all the range limits are within the entity size limits. Fixup negative ranges. Resolving is idempotent,
+    so a handler may resolve the ranges before the filter is serviced.
+ */
+PUBLIC int httpResolveRanges(HttpStream *stream, MprOff length)
+{
+    HttpTx    *tx;
+    HttpRange *range;
+    MprOff    suffix;
+
+    tx = stream->tx;
     for (range = tx->outputRanges; range; range = range->next) {
         /*
                 Range: 0-49             first 50 bytes
@@ -20505,7 +21450,7 @@ static int fixRangeLength(HttpStream *stream, HttpQueue *q)
                 return MPR_ERR_CANT_COMPLETE;
             }
         }
-        range->len = (int) (range->end - range->start);
+        range->len = range->end - range->start;
     }
     /*
         Check ascending, non-overlapping offsets after resolving suffix ranges.
@@ -20515,6 +21460,13 @@ static int fixRangeLength(HttpStream *stream, HttpQueue *q)
             httpBadRequestError(stream, HTTP_CLOSE | HTTP_CODE_RANGE_NOT_SATISFIABLE, "Overlapping ranges");
             return MPR_ERR_CANT_COMPLETE;
         }
+    }
+    /*
+        The body sent is the selected bytes, so a length the handler declared no longer describes it. The pipeline
+        computes the framing of what is sent. A HEAD response has no body and keeps the handler's length.
+     */
+    if (!(tx->flags & HTTP_TX_NO_BODY) && !(stream->rx->flags & HTTP_HEAD)) {
+        tx->length = -1;
     }
     return 1;
 }
@@ -21452,14 +22404,18 @@ static HttpRouteOp *createRouteOp(cchar *name, int flags);
 static void definePathVars(HttpRoute *route);
 static void defineHostVars(HttpRoute *route);
 static char *expandTokens(HttpStream *stream, cchar *path);
-static char *expandPatternTokens(cchar *str, cchar *replacement, int *matches, int matchCount);
 static char *expandRequestTokens(HttpStream *stream, char *targetKey);
+static void putMatch(MprBuf *buf, cchar *str, ssize len, ssize start, ssize end);
+static void putRequestToken(HttpStream *stream, MprBuf *buf, cchar *token);
+static char *getSslStateField(cchar *state, cchar *name);
 static void sendRouteRedirect(HttpStream *stream, int status, cchar *target);
 static int finalizePattern(HttpRoute *route);
 static bool hasTopLevelAlternation(cchar *pattern);
 static char *finalizeReplacement(HttpRoute *route, cchar *str);
 static char *finalizeTemplate(HttpRoute *route);
 static bool isGuardedRoute(HttpRoute *route);
+static bool isSameGuard(HttpRoute *guard, HttpRoute *route);
+static bool routeClaimsPath(HttpRoute *route, cchar *path);
 static bool isXsrfProtectedMethod(HttpRx *rx);
 static bool xsrfPermitsLogin(HttpStream *stream, HttpRoute *route);
 static bool matchInBounds(ssize len, ssize start, ssize end);
@@ -21762,7 +22718,10 @@ PUBLIC HttpRoute *httpCreateAliasRoute(HttpRoute *parent, cchar *pattern, cchar 
     if ((route = httpCreateInheritedRoute(parent)) == 0) {
         return 0;
     }
-    httpSetRoutePattern(route, pattern, 0);
+    parent->children++;
+    if (httpSetRoutePattern(route, pattern, 0) < 0) {
+        return 0;
+    }
     if (path) {
         httpSetRouteDocuments(route, path);
     }
@@ -21772,23 +22731,43 @@ PUBLIC HttpRoute *httpCreateAliasRoute(HttpRoute *parent, cchar *pattern, cchar 
 
 
 /*
+    Access controls are copied into a nested route when it is created, so one configured afterwards is not
+    inherited. Refuse the configuration rather than start with the nested routes serving every client.
+ */
+PUBLIC int httpCheckRouteAccessOrder(HttpRoute *route, cchar *directive)
+{
+    if (!route || route->children == 0) {
+        return 0;
+    }
+    mprLog("error http config", 0, "%s for route \"%s\" comes after %d route%s created inside it. Nested routes, "
+           "aliases, redirects and virtual hosts copy the access controls of the enclosing route when they are "
+           "defined, so a control defined later would not apply to them. Move %s before them.",
+           directive, route->pattern && *route->pattern ? route->pattern : "/", route->children,
+           route->children == 1 ? "" : "s", directive);
+    return MPR_ERR_BAD_STATE;
+}
+
+
+/*
     This routine binds a new route to a URI. It creates a handler, route and binds a callback to that route.
+    The callback runs only for requests matched by this route.
  */
 PUBLIC HttpRoute *httpCreateActionRoute(HttpRoute *parent, cchar *pattern, HttpAction action)
 {
     HttpRoute *route;
-    cchar     *name;
 
     if (!pattern || !action) {
         return 0;
     }
-    if ((route = httpCreateInheritedRoute(parent)) != 0) {
-        route->handler = route->http->actionHandler;
-        httpSetRoutePattern(route, pattern, 0);
-        name = strim(pattern, "^$", 0);
-        httpDefineAction(name, action);
-        httpFinalizeRoute(route);
+    if ((route = httpCreateInheritedRoute(parent)) == 0) {
+        return 0;
     }
+    if (httpSetRoutePattern(route, pattern, 0) < 0) {
+        return 0;
+    }
+    route->handler = route->http->actionHandler;
+    route->action = action;
+    httpFinalizeRoute(route);
     return route;
 }
 
@@ -21878,8 +22857,8 @@ PUBLIC void httpRouteRequest(HttpStream *stream)
     if (rewrites >= ME_MAX_REWRITE) {
         httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR, "Too many request rewrites");
     }
-    if (rx->methodGuard && !isGuardedRoute(route) && !stream->error) {
-        /* An access controlled route claimed the URI but not the method. An unguarded route must not serve it. */
+    if (rx->methodGuard && !isSameGuard(rx->methodGuard, route) && !stream->error) {
+        /* An access controlled route claimed the URI but not the method. Only the same policy may serve it. */
         httpSetHeaderString(stream, "Allow", httpGetRouteMethods(rx->methodGuard));
         httpError(stream, HTTP_CODE_BAD_METHOD, "Method not allowed");
     }
@@ -21910,8 +22889,12 @@ static int matchRoute(HttpStream *stream, HttpRoute *route)
         if (!routeStartsPath(route, rx->pathInfo, route->prefix)) {
             return HTTP_ROUTE_REJECT;
         }
-        savePathInfo = rx->pathInfo;
         pathInfo = &rx->pathInfo[route->prefixLen];
+        //  A prefix claims whole segments only, so the stripped path stays absolute
+        if (*pathInfo != '/' && *pathInfo != '\0') {
+            return HTTP_ROUTE_REJECT;
+        }
+        savePathInfo = rx->pathInfo;
         if (*pathInfo == '\0') {
             pathInfo = "/";
         }
@@ -21930,6 +22913,8 @@ static int matchRoute(HttpStream *stream, HttpRoute *route)
         /* Clear authentication from routes that were not selected. */
         rx->authenticated = 0;
         rx->authenticateProbed = 0;
+        rx->passwordDigest = 0;
+        stream->encoded = 0;
         stream->user = 0;
         stream->username = 0;
     }
@@ -21978,24 +22963,137 @@ static int matchRequestUri(HttpStream *stream, HttpRoute *route)
 }
 
 
+#define GUARD_AUTH          0x1
+#define GUARD_ALLOW_DENY    0x2
+#define GUARD_SECURE        0x4
+
 /*
-    A guarded route enforces access control: an authentication type served by the auth condition, or Allow/Deny lists.
+    Return the access controls a route enforces: an authentication type served by the auth condition, Allow/Deny lists
+    and Require secure.
  */
-static bool isGuardedRoute(HttpRoute *route)
+static int getRouteGuards(HttpRoute *route)
 {
     HttpRouteOp *op;
     HttpAuth    *auth;
-    int         next;
+    int         guards, next;
 
     auth = route->auth;
+    guards = 0;
     for (ITERATE_ITEMS(route->conditions, op, next)) {
         if (op->flags & HTTP_ROUTE_NOT) {
             continue;
         }
         if (scaselessmatch(op->name, "allowDeny")) {
-            return 1;
+            guards |= GUARD_ALLOW_DENY;
+        } else if (scaselessmatch(op->name, "auth") && auth && auth->type &&
+                   (auth->type->flags & HTTP_AUTH_TYPE_CONDITION)) {
+            guards |= GUARD_AUTH;
+        } else if (scaselessmatch(op->name, "secure") && (op->flags & HTTP_ROUTE_REQUIRE_SECURE)) {
+            guards |= GUARD_SECURE;
         }
-        if (scaselessmatch(op->name, "auth") && auth && auth->type && (auth->type->flags & HTTP_AUTH_TYPE_CONDITION)) {
+    }
+    return guards;
+}
+
+
+static bool isGuardedRoute(HttpRoute *route)
+{
+    return getRouteGuards(route) != 0;
+}
+
+
+static bool sameKeys(MprHash *a, MprHash *b)
+{
+    MprKey *kp;
+
+    if (a == b) {
+        return 1;
+    }
+    if ((a ? a->length : 0) != (b ? b->length : 0)) {
+        return 0;
+    }
+    for (ITERATE_KEYS(a, kp)) {
+        if (!mprLookupKey(b, kp->key)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/*
+    Test if a route enforces the same access control as the guard route that claimed the URI but refused the method.
+    Route groups that split methods across siblings share one policy. Enforcing some other policy is not enough.
+ */
+static bool isSameGuard(HttpRoute *guard, HttpRoute *route)
+{
+    HttpAuth *a, *b;
+    int      guards;
+
+    if ((guards = getRouteGuards(guard)) != getRouteGuards(route)) {
+        return 0;
+    }
+    a = guard->auth;
+    b = route->auth;
+    if (a == b) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    if (guards & GUARD_AUTH) {
+        if (a->type != b->type || a->store != b->store || !smatch(a->realm, b->realm) ||
+            !a->permittedUsers != !b->permittedUsers || !sameKeys(a->permittedUsers, b->permittedUsers) ||
+            !sameKeys(a->abilities, b->abilities)) {
+            return 0;
+        }
+    }
+    if (guards & GUARD_ALLOW_DENY) {
+        if ((a->flags & (HTTP_ALLOW_DENY | HTTP_DENY_ALLOW)) != (b->flags & (HTTP_ALLOW_DENY | HTTP_DENY_ALLOW)) ||
+            !sameKeys(a->allow, b->allow) || !sameKeys(a->deny, b->deny)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/*
+    Test if a route's prefix and pattern match a path, ignoring methods and conditions.
+ */
+static bool routeClaimsPath(HttpRoute *route, cchar *path)
+{
+    int matches[ME_MAX_ROUTE_MATCHES * 2], count;
+
+    if (route->prefix && *route->prefix) {
+        if (!routeStartsPath(route, path, route->prefix)) {
+            return 0;
+        }
+        path = path[route->prefixLen] ? &path[route->prefixLen] : "/";
+    }
+    if (!route->patternCompiled) {
+        return !(route->pattern && *route->pattern);
+    }
+    count = httpMatchPattern(route->patternCompiled, path, matches, sizeof(matches) / sizeof(int));
+    return (route->flags & HTTP_ROUTE_NOT) ? count <= 0 : count > 0;
+}
+
+
+PUBLIC bool httpIsPathGuardedElsewhere(HttpStream *stream, cchar *path)
+{
+    HttpRoute *route, *selected;
+    int       next;
+
+    if (!stream->host || !stream->rx || !stream->rx->route || !path) {
+        return 0;
+    }
+    selected = stream->rx->route;
+    for (ITERATE_ITEMS(stream->host->routes, route, next)) {
+        if (route == selected) {
+            if (routeClaimsPath(route, path)) {
+                return 0;
+            }
+        } else if (isGuardedRoute(route) && !isSameGuard(route, selected) && routeClaimsPath(route, path)) {
             return 1;
         }
     }
@@ -22046,15 +23144,17 @@ static int checkRoute(HttpStream *stream, HttpRoute *route)
 
     if (route->requestHeaders) {
         for (next = 0; (op = mprGetNextItem(route->requestHeaders, &next)) != 0; ) {
-            if ((header = httpGetHeader(stream, op->name)) != 0) {
+            header = httpGetHeader(stream, op->name);
+            result = 0;
+            if (header) {
                 count = httpMatchPattern(op->mdata, header, matched, sizeof(matched) / sizeof(int));
                 result = count > 0;
-                if (op->flags & HTTP_ROUTE_NOT) {
-                    result = !result;
-                }
-                if (!result) {
-                    return HTTP_ROUTE_REJECT;
-                }
+            }
+            if (op->flags & HTTP_ROUTE_NOT) {
+                result = !result;
+            }
+            if (!result) {
+                return HTTP_ROUTE_REJECT;
             }
         }
     }
@@ -22246,6 +23346,54 @@ PUBLIC cchar *httpMapContent(HttpStream *stream, cchar *filename)
 }
 
 
+/*
+    Test if the filename is a compressed variant (gz or br) that the route map substitutes for an existing base file.
+    This inverts the extension rewrite in httpMapContent. Such a variant must not also be served by its own name.
+ */
+static bool isMappedVariant(HttpRoute *route, cchar *filename)
+{
+    MprKey  *kp;
+    MprList *extensions;
+    MprPath info;
+    cchar   *ext, *suffix;
+    char    *base;
+    ssize   len, suffixLen;
+    int     next;
+
+    len = slen(filename);
+    for (ITERATE_KEYS(route->map, kp)) {
+        extensions = (MprList*) kp->data;
+        for (ITERATE_ITEMS(extensions, ext, next)) {
+            if (!sends(ext, "gz") && !sends(ext, "br")) {
+                continue;
+            }
+            if (kp->key[0] == '\0') {
+                //  All extensions: the variant is the base name with the mapping appended
+                suffix = ext;
+            } else {
+                //  The variant replaces the extension of the base
+                suffix = (*ext == '.') ? ext : sjoin(".", ext, NULL);
+            }
+            suffixLen = slen(suffix);
+            if (len <= suffixLen || !smatch(&filename[len - suffixLen], suffix)) {
+                continue;
+            }
+            base = snclone(filename, len - suffixLen);
+            if (kp->key[0]) {
+                base = sjoin(base, ".", kp->key, NULL);
+            } else if (mprLookupKeyEntry(route->map, httpGetPathExt(base)) != 0) {
+                //  The all-extensions mapping applies only when the base extension has no mapping of its own
+                continue;
+            }
+            if (mprGetPathInfo(base, &info) == 0 && info.isReg) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+
 PUBLIC void httpMapFile(HttpStream *stream)
 {
     HttpTx   *tx;
@@ -22269,11 +23417,20 @@ PUBLIC void httpMapFile(HttpStream *stream)
         filename = sjoin(stream->rx->route->documents, "/", filename, NULL);
     }
 
+    if (stream->rx->route->map && !(tx->flags & HTTP_TX_NO_MAP) && isMappedVariant(stream->rx->route, filename)) {
+        httpLogStream(stream, "rx.route.map", "error", "msg:Mapped variant requested by name, filename:%s", filename);
+        httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot find document");
+        tx->fileInfo.checked = 1;
+        tx->fileInfo.valid = 0;
+        return;
+    }
     /*
-        Sets tx->fileInfo
-        Set header for zipped
+        Content negotiation selects the variant for a GET, HEAD or POST. A PUT or DELETE names the resource
+        itself, so is not mapped.
      */
-    filename = httpMapContent(stream, filename);
+    if (!(stream->rx->flags & (HTTP_PUT | HTTP_DELETE))) {
+        filename = httpMapContent(stream, filename);
+    }
     /*
         Sets tx->filename, tx->ext, tx->info, tx->tag
      */
@@ -22286,9 +23443,10 @@ PUBLIC void httpMapFile(HttpStream *stream)
 PUBLIC int httpAddRouteCondition(HttpRoute *route, cchar *name, cchar *details, int flags)
 {
     HttpRouteOp *op;
+    HttpRoute   *formRoute;
     cchar       *errMsg;
     char        *pattern, *value;
-    int         column;
+    int         column, next;
 
     assert(route);
 
@@ -22331,6 +23489,14 @@ PUBLIC int httpAddRouteCondition(HttpRoute *route, cchar *name, cchar *details, 
         op->details = finalizeReplacement(route, details);
     }
     addUniqueItem(route->conditions, op);
+
+    if (route->auth && route->auth->formRoutes &&
+        (scaselessmatch(name, "allowDeny") || (scaselessmatch(name, "secure") && (flags & HTTP_ROUTE_REQUIRE_SECURE)))) {
+        // The form login routes copied this route's conditions: apply a later address or transport control to them
+        for (ITERATE_ITEMS(route->auth->formRoutes, formRoute, next)) {
+            httpAddRouteCondition(formRoute, name, details, flags);
+        }
+    }
     return 0;
 }
 
@@ -22812,9 +23978,15 @@ PUBLIC void httpSetRouteEnvEscape(HttpRoute *route, bool on)
 }
 
 
-PUBLIC void httpSetRouteEnvPrefix(HttpRoute *route, cchar *prefix)
+PUBLIC int httpSetRouteEnvPrefix(HttpRoute *route, cchar *prefix)
 {
+    //  The handlers fold - to _ when building names, so HTTP- is HTTP_
+    if (prefix == 0 || *prefix == '\0' || sncaselesscmp(prefix, "HTTP_", 5) == 0 ||
+        sncaselesscmp(prefix, "HTTP-", 5) == 0 || httpIsCgiVarBlocked(prefix)) {
+        return MPR_ERR_BAD_ARGS;
+    }
     route->envPrefix = sclone(prefix);
+    return 0;
 }
 
 
@@ -22960,16 +24132,44 @@ PUBLIC void httpSetRouteCookiePersist(HttpRoute *route, int enable)
 }
 
 
-PUBLIC void httpSetRouteCookieSame(HttpRoute *route, cchar *value)
+PUBLIC void httpSetRouteCookieSecure(HttpRoute *route, bool enable)
 {
-    route->flags &= ~(HTTP_ROUTE_NONE_COOKIE | HTTP_ROUTE_LAX_COOKIE | HTTP_ROUTE_STRICT_COOKIE);
-    if (smatch(value, "none")) {
-        route->flags |= HTTP_ROUTE_NONE_COOKIE;
-    } else if (smatch(value, "lax")) {
-        route->flags |= HTTP_ROUTE_LAX_COOKIE;
-    } else if (smatch(value, "strict")) {
-        route->flags |= HTTP_ROUTE_STRICT_COOKIE;
+    route->flags &= ~HTTP_ROUTE_SECURE_COOKIE;
+    if (enable) {
+        route->flags |= HTTP_ROUTE_SECURE_COOKIE;
     }
+}
+
+
+PUBLIC bool httpIsCookieSecure(HttpStream *stream)
+{
+    HttpRoute   *route;
+
+    route = stream->rx ? stream->rx->route : 0;
+    return stream->secure || (route && (route->flags & HTTP_ROUTE_SECURE_COOKIE));
+}
+
+
+/*
+    An unrecognized value is refused rather than read as the Lax default. A null or empty value selects the default.
+ */
+PUBLIC int httpSetRouteCookieSame(HttpRoute *route, cchar *value)
+{
+    int flag;
+
+    if (value == 0 || *value == '\0') {
+        flag = 0;
+    } else if (smatch(value, "none")) {
+        flag = HTTP_ROUTE_NONE_COOKIE;
+    } else if (smatch(value, "lax")) {
+        flag = HTTP_ROUTE_LAX_COOKIE;
+    } else if (smatch(value, "strict")) {
+        flag = HTTP_ROUTE_STRICT_COOKIE;
+    } else {
+        return MPR_ERR_BAD_ARGS;
+    }
+    route->flags = (route->flags & ~(HTTP_ROUTE_NONE_COOKIE | HTTP_ROUTE_LAX_COOKIE | HTTP_ROUTE_STRICT_COOKIE)) | flag;
+    return 0;
 }
 
 
@@ -22978,7 +24178,7 @@ PUBLIC int httpSetRoutePattern(HttpRoute *route, cchar *pattern, int flags)
     assert(route);
     assert(pattern);
 
-    route->flags |= (flags & HTTP_ROUTE_NOT);
+    route->flags = (route->flags & ~HTTP_ROUTE_NOT) | (flags & HTTP_ROUTE_NOT);
     route->pattern = sclone(pattern);
     return finalizePattern(route);
 }
@@ -22996,9 +24196,10 @@ PUBLIC void httpSetRoutePrefix(HttpRoute *route, cchar *prefix)
             route->prefix = MPR->emptyString;
             route->prefixLen = 0;
         } else {
-            route->prefix = sclone(prefix);
-            route->prefixLen = slen(prefix);
-            httpSetRouteVar(route, "PREFIX", prefix);
+            //  A trailing slash would leave the stripped path relative
+            route->prefix = strim(prefix, "/", MPR_TRIM_END);
+            route->prefixLen = slen(route->prefix);
+            httpSetRouteVar(route, "PREFIX", route->prefix);
         }
     } else {
         route->prefix = MPR->emptyString;
@@ -23189,7 +24390,12 @@ static bool hasTopLevelAlternation(cchar *pattern)
         if (*cp == '\\' && cp[1]) {
             cp++;
         } else if (*cp == '[') {
-            for (cp++; *cp && *cp != ']'; cp++) {
+            //  A "]" first in a class, after any "^", is a literal member
+            cp += (cp[1] == '^') ? 2 : 1;
+            if (*cp == ']') {
+                cp++;
+            }
+            for (; *cp && *cp != ']'; cp++) {
                 if (*cp == '\\' && cp[1]) {
                     cp++;
                 }
@@ -23237,8 +24443,9 @@ static int finalizePattern(HttpRoute *route)
         Create an simple literal startWith string to optimize route rejection.
      */
     len = strcspn(startPattern, "^$*+?.(|{[\\");
-    if (len > 0 && (startPattern[len] == '*' || startPattern[len] == '?')) {
-        //  The quantifier makes the last literal character optional
+    if (len > 0 && (startPattern[len] == '*' || startPattern[len] == '?' ||
+                    (startPattern[len] == '\\' && startPattern[len + 1] == '{'))) {
+        //  The quantifier, including an escaped "\{n,m}" repeat, may make the last literal character optional
         len--;
     }
     if (len) {
@@ -23267,14 +24474,6 @@ static int finalizePattern(HttpRoute *route)
     } else {
         startPattern = sjoin("^", startPattern, NULL);
     }
-    if ((route->flags & HTTP_ROUTE_NOT) || hasTopLevelAlternation(route->pattern)) {
-        /*
-            Negation and alternation cannot use a leading-literal fast reject or the preceding route's startSegment
-            group.
-         */
-        route->startWith = route->startSegment = 0;
-        route->startWithLen = route->startSegmentLen = 0;
-    }
     for (cp = startPattern; *cp; cp++) {
         /* Alias for optional, non-capturing pattern:  "(?: PAT )?" */
         if (*cp == '(' && cp[1] == '~') {
@@ -23295,7 +24494,10 @@ static int finalizePattern(HttpRoute *route)
                 mprAdjustBufEnd(pattern, -1);
                 mprPutCharToBuf(pattern, *cp);
             } else {
-                if ((ep = schr(cp, '}')) != 0) {
+                if ((ep = schr(cp, '}')) == 0) {
+                    mprLog("error http route", 0, "Unterminated token in route pattern \"%s\"", route->pattern);
+                    return MPR_ERR_BAD_SYNTAX;
+                } else {
                     /* Trim {} off the token and replace in pattern with "([^/]*)"  */
                     token = snclone(&cp[1], ep - cp - 1);
                     if ((field = schr(token, '=')) != 0) {
@@ -23319,6 +24521,11 @@ static int finalizePattern(HttpRoute *route)
     }
     mprAddNullToBuf(pattern);
     route->optimizedPattern = sclone(mprGetBufStart(pattern));
+    if ((route->flags & HTTP_ROUTE_NOT) || hasTopLevelAlternation(route->optimizedPattern)) {
+        // Negation and alternation cannot use the leading-literal fast reject. Test the compiled form.
+        route->startWith = route->startSegment = 0;
+        route->startWithLen = route->startSegmentLen = 0;
+    }
     if (mprGetListLength(route->tokens) == 0) {
         route->tokens = 0;
     }
@@ -23329,8 +24536,8 @@ static int finalizePattern(HttpRoute *route)
      */
     if (route->flags & HTTP_ROUTE_ALIAS) {
         /*
-            Build Alias prefix captures directly. Non-slash prefixes require a segment boundary and must absorb the
-            separator before capturing the remainder.
+            Build Alias prefix captures directly. A non-slash prefix ends at a segment boundary and absorbs the
+            separator.
          */
         cp = (char*) &route->optimizedPattern[1];
         route->patternCompiled = httpCreatePrefixPattern(cp, sends(cp, "/") ? 0 :
@@ -23551,11 +24758,7 @@ static void warnTruncatedPasswords(HttpRoute *route)
     if (!auth || !auth->userCache || !auth->realm || *auth->realm == '\0') {
         return;
     }
-    /*
-        One line per account per realm. Routes inherit their auth, so the same account is finalized once
-        for every route sharing it. Deduped on "user:realm" rather than on the user alone, because the
-        same account is exposed separately in each realm it appears under.
-     */
+    // One line per account per realm: dedupe on "user:realm" as routes share inherited auth
     if (!warned) {
         warned = mprCreateHash(0, 0);
         mprAddRoot(warned);
@@ -23693,6 +24896,7 @@ PUBLIC void httpFinalizeRoute(HttpRoute *route)
     }
     route->caseInsensitive = detectCaseInsensitiveDocuments(route->documents);
     applyRouteCase(route);
+    httpCheckRouteDocumentSpelling(route);
     warnTruncatedPasswords(route);
 #if ME_HTTP_CACHE
     warnUnkeyedCache(route);
@@ -24232,11 +25436,9 @@ static int redirectTarget(HttpStream *stream, HttpRoute *route, HttpRouteOp *op)
 
 
 /*
-    Redirect to a configured Redirect or secure-redirect target. Only the configured text is templated: a leading
-    "~" is the route top. Values substituted from the request ($N captures, ${param:x}, ${header:x}, ${request:x})
-    are inserted literally and never templated a second time, so a client cannot inject ${DOCUMENTS}, ${HOME},
-    another parameter's name or a leading "~". A configured link specification ("@action" or "{...}") is still
-    resolved by httpRedirect.
+    Redirect to a configured Redirect or secure-redirect target. Only the configured text is templated. Values
+    substituted from the request are inserted literally and never templated again. A configured link specification
+    ("@action" or "{...}") is resolved by httpRedirect.
  */
 static void sendRouteRedirect(HttpStream *stream, int status, cchar *target)
 {
@@ -24317,7 +25519,9 @@ PUBLIC HttpRoute *httpDefineRoute(HttpRoute *parent, cchar *methods, cchar *patt
     if ((route = httpCreateInheritedRoute(parent)) == 0) {
         return 0;
     }
-    httpSetRoutePattern(route, pattern, 0);
+    if (httpSetRoutePattern(route, pattern, 0) < 0) {
+        return 0;
+    }
     if (methods) {
         httpSetRouteMethods(route, methods);
     }
@@ -24456,7 +25660,9 @@ PUBLIC HttpRoute *httpAddWebSocketsRoute(HttpRoute *parent, cchar *action)
 
     pattern = sfmt("^%s/{controller}/%s", parent->prefix, action);
     path = sjoin("$1/", action, NULL);
-    route = httpDefineRoute(parent, "OPTIONS,GET", pattern, path, "${controller}.c");
+    if ((route = httpDefineRoute(parent, "OPTIONS,GET", pattern, path, "${controller}.c")) == 0) {
+        return 0;
+    }
     httpAddRouteFilter(route, "webSocketFilter", "", HTTP_STAGE_RX | HTTP_STAGE_TX);
 
     /*
@@ -24529,7 +25735,8 @@ static void addUniqueItem(MprList *list, HttpRouteOp *op)
     assert(op);
 
     if (!opPresent(list, op)) {
-        index = smatch(op->name, "secure") ? 0 : list->length;
+        // Address and transport controls run before credentials are examined
+        index = (smatch(op->name, "secure") || smatch(op->name, "allowDeny")) ? 0 : list->length;
         mprInsertItemAtPos(list, index, op);
     }
 }
@@ -24586,15 +25793,85 @@ static void defineHostVars(HttpRoute *route)
 }
 
 
+/*
+    Expand a finalized replacement in one pass. "$N", "$&", "$`" and "$'" insert pattern captures and "$${key:field}"
+    inserts a request token. Inserted values are copied literally and never rescanned.
+ */
 static char *expandTokens(HttpStream *stream, cchar *str)
 {
     HttpRx *rx;
+    MprBuf *buf;
+    cchar  *cp, *end, *src;
+    ssize  len;
+    int    *matches, submatch;
 
     assert(stream);
     assert(str);
 
     rx = stream->rx;
-    return expandRequestTokens(stream, expandPatternTokens(rx->pathInfo, str, rx->matches, rx->matchCount));
+    src = rx->pathInfo ? rx->pathInfo : "";
+    len = slen(src);
+    matches = rx->matches;
+    buf = mprCreateBuf(-1, -1);
+
+    for (cp = str; *cp; cp++) {
+        if (*cp != '$') {
+            mprPutCharToBuf(buf, *cp);
+            continue;
+        }
+        switch (*++cp) {
+        case '\0':
+            mprPutCharToBuf(buf, '$');
+            cp--;
+            break;
+        case '$':
+            if (cp[1] == '{' && (end = strchr(&cp[2], '}')) != 0) {
+                putRequestToken(stream, buf, snclone(&cp[2], end - &cp[2]));
+                cp = end;
+            } else {
+                mprPutCharToBuf(buf, '$');
+            }
+            break;
+        case '&':
+            if (rx->matchCount > 0) {
+                putMatch(buf, src, len, matches[0], matches[1]);
+            }
+            break;
+        case '`':
+            if (rx->matchCount > 0) {
+                putMatch(buf, src, len, 0, matches[0]);
+            }
+            break;
+        case '\'':
+            if (rx->matchCount > 0) {
+                putMatch(buf, src, len, matches[1], len);
+            }
+            break;
+        default:
+            if (!isdigit((uchar) *cp)) {
+                mprDebug("http route", 5, "Bad replacement $ specification in page");
+                return sclone("");
+            }
+            submatch = (int) atoi(cp);
+            while (isdigit((uchar) cp[1])) {
+                cp++;
+            }
+            if (submatch < rx->matchCount) {
+                putMatch(buf, src, len, matches[submatch * 2], matches[submatch * 2 + 1]);
+            }
+            break;
+        }
+    }
+    mprAddNullToBuf(buf);
+    return sclone(mprGetBufStart(buf));
+}
+
+
+static void putMatch(MprBuf *buf, cchar *str, ssize len, ssize start, ssize end)
+{
+    if (matchInBounds(len, start, end)) {
+        mprPutSubStringToBuf(buf, &str[start], end - start);
+    }
 }
 
 
@@ -24603,25 +25880,16 @@ static char *expandTokens(HttpStream *stream, cchar *str)
  */
 static char *expandRequestTokens(HttpStream *stream, char *str)
 {
-    HttpRx    *rx;
-    HttpTx    *tx;
-    HttpRoute *route;
-    HttpUri   *uri;
-    MprBuf    *buf;
-    HttpLang  *lang;
-    char      *tok, *cp, *key, *value, *field, *header, *defaultValue, *state, *v, *p, *end;
+    MprBuf *buf;
+    char   *tok, *cp, *end;
 
     assert(stream);
 
     if (!str || *str == '\0') {
         return sclone("");
     }
-    rx = stream->rx;
-    route = rx->route;
-    tx = stream->tx;
     buf = mprCreateBuf(-1, -1);
     tok = 0;
-    uri = rx->parsedUri;
 
     for (cp = str; cp && *cp; ) {
         if ((tok = strstr(cp, "${")) == 0) {
@@ -24640,134 +25908,11 @@ static char *expandRequestTokens(HttpStream *stream, char *str)
             continue;
         }
         *end = '\0';
-        if ((key = stok(&tok[2], ".:", &value)) == 0 || value == 0) {
-            *end = '}';
-            mprPutBlockToBuf(buf, tok, cp - tok);
-            continue;
-        }
-        if (smatch(key, "header")) {
-            header = stok(value, "=", &defaultValue);
-            if ((value = (char*) httpGetHeader(stream, header)) == 0) {
-                value = defaultValue ? defaultValue : "";
-            }
-            mprPutStringToBuf(buf, value);
-
-        } else if (smatch(key, "param")) {
-            field = stok(value, "=", &defaultValue);
-            if (defaultValue == 0) {
-                defaultValue = "";
-            }
-            mprPutStringToBuf(buf, httpGetParam(stream, field, defaultValue));
-
-        } else if (smatch(key, "request")) {
-            value = stok(value, "=", &defaultValue);
-            //  OPT with switch on first char
-
-            if (smatch(value, "authenticated")) {
-                mprPutStringToBuf(buf, rx->authenticated ? "true" : "false");
-
-            } else if (smatch(value, "clientAddress")) {
-                mprPutStringToBuf(buf, stream->ip);
-
-            } else if (smatch(value, "clientPort")) {
-                mprPutIntToBuf(buf, stream->port);
-
-            } else if (smatch(value, "error")) {
-                mprPutStringToBuf(buf, stream->errorMsg);
-
-            } else if (smatch(value, "ext")) {
-                mprPutStringToBuf(buf, uri->ext);
-
-            } else if (smatch(value, "extraPath")) {
-                mprPutStringToBuf(buf, rx->extraPath);
-
-            } else if (smatch(value, "filename")) {
-                mprPutStringToBuf(buf, tx->filename);
-
-            } else if (scaselessmatch(value, "language")) {
-                if (!defaultValue) {
-                    defaultValue = route->defaultLanguage;
-                }
-                if ((lang = httpGetLanguage(stream, route->languages, defaultValue)) != 0) {
-                    mprPutStringToBuf(buf, lang->suffix);
-                } else {
-                    mprPutStringToBuf(buf, defaultValue);
-                }
-
-            } else if (scaselessmatch(value, "languageDir")) {
-                lang = httpGetLanguage(stream, route->languages, 0);
-                if (!defaultValue) {
-                    defaultValue = ".";
-                }
-                mprPutStringToBuf(buf, lang ? lang->path : defaultValue);
-
-            } else if (smatch(value, "host")) {
-                mprPutStringToBuf(buf, httpFormatUri(0, uri->host, uri->port, 0, 0, 0, 0));
-
-            } else if (smatch(value, "method")) {
-                mprPutStringToBuf(buf, rx->method);
-
-            } else if (smatch(value, "origin")) {
-                if (rx->origin) {
-                    mprPutStringToBuf(buf, rx->origin);
-                } else {
-                    mprPutStringToBuf(buf, httpFormatUri(rx->parsedUri->scheme, uri->host, uri->port, 0, 0, 0, 0));
-                }
-
-            } else if (smatch(value, "originalUri")) {
-                mprPutStringToBuf(buf, rx->originalUri);
-
-            } else if (smatch(value, "pathInfo")) {
-                mprPutStringToBuf(buf, rx->pathInfo);
-
-            } else if (smatch(value, "prefix")) {
-                mprPutStringToBuf(buf, route->prefix);
-
-            } else if (smatch(value, "query")) {
-                mprPutStringToBuf(buf, uri->query);
-
-            } else if (smatch(value, "reference")) {
-                mprPutStringToBuf(buf, uri->reference);
-
-            } else if (smatch(value, "scheme")) {
-                if (uri->scheme) {
-                    mprPutStringToBuf(buf, uri->scheme);
-                } else{
-                    mprPutStringToBuf(buf, (stream->secure) ? "https" : "http");
-                }
-
-            } else if (smatch(value, "scriptName")) {
-                mprPutStringToBuf(buf, rx->scriptName);
-
-            } else if (smatch(value, "serverAddress")) {
-                /* Pure IP address, no port. See "serverPort" */
-                mprPutStringToBuf(buf, stream->sock->acceptIp);
-
-            } else if (smatch(value, "serverPort")) {
-                mprPutIntToBuf(buf, stream->sock->acceptPort);
-
-            } else if (smatch(value, "uri")) {
-                mprPutStringToBuf(buf, rx->uri);
-            }
-
-        } else if (smatch(key, "ssl")) {
-            value = stok(value, "=", &defaultValue);
-            if (smatch(value, "state")) {
-                mprPutStringToBuf(buf, mprGetSocketState(stream->sock));
-            } else {
-                state = mprGetSocketState(stream->sock);
-                if ((p = scontains(state, value)) != 0) {
-                    stok(p, "=", &v);
-                    mprPutStringToBuf(buf, stok(v, ", ", NULL));
-                }
-            }
-        }
+        putRequestToken(stream, buf, &tok[2]);
+        *end = '}';
     }
-    if (tok) {
-        if (cp && tok > cp) {
-            mprPutBlockToBuf(buf, tok, tok - cp);
-        }
-    } else {
+    // Copy the text after the last complete token
+    if (!tok) {
         mprPutStringToBuf(buf, cp);
     }
     mprAddNullToBuf(buf);
@@ -24775,86 +25920,173 @@ static char *expandRequestTokens(HttpStream *stream, char *str)
 }
 
 
-PUBLIC char *httpExpandVars(HttpStream *stream, cchar *str)
+/*
+    Append the value of one request token. The token is the text between "${" and "}".
+ */
+static void putRequestToken(HttpStream *stream, MprBuf *buf, cchar *token)
 {
-    return expandRequestTokens(stream, stemplate(str, stream->rx->route->vars));
+    HttpRx    *rx;
+    HttpTx    *tx;
+    HttpRoute *route;
+    HttpUri   *uri;
+    HttpLang  *lang;
+    char      *key, *value, *field, *header, *defaultValue, *state;
+
+    rx = stream->rx;
+    route = rx->route;
+    tx = stream->tx;
+    uri = rx->parsedUri;
+
+    if ((key = stok(sclone(token), ".:", &value)) == 0 || value == 0) {
+        mprPutToBuf(buf, "${%s}", token);
+        return;
+    }
+    if (smatch(key, "header")) {
+        header = stok(value, "=", &defaultValue);
+        if ((value = (char*) httpGetHeader(stream, header)) == 0) {
+            value = defaultValue ? defaultValue : "";
+        }
+        mprPutStringToBuf(buf, value);
+
+    } else if (smatch(key, "param")) {
+        field = stok(value, "=", &defaultValue);
+        if (defaultValue == 0) {
+            defaultValue = "";
+        }
+        mprPutStringToBuf(buf, httpGetParam(stream, field, defaultValue));
+
+    } else if (smatch(key, "request")) {
+        value = stok(value, "=", &defaultValue);
+        //  OPT with switch on first char
+
+        if (smatch(value, "authenticated")) {
+            mprPutStringToBuf(buf, rx->authenticated ? "true" : "false");
+
+        } else if (smatch(value, "clientAddress")) {
+            mprPutStringToBuf(buf, stream->ip);
+
+        } else if (smatch(value, "clientPort")) {
+            mprPutIntToBuf(buf, stream->port);
+
+        } else if (smatch(value, "error")) {
+            mprPutStringToBuf(buf, stream->errorMsg);
+
+        } else if (smatch(value, "ext")) {
+            mprPutStringToBuf(buf, uri->ext);
+
+        } else if (smatch(value, "extraPath")) {
+            mprPutStringToBuf(buf, rx->extraPath);
+
+        } else if (smatch(value, "filename")) {
+            mprPutStringToBuf(buf, tx->filename);
+
+        } else if (scaselessmatch(value, "language")) {
+            if (!defaultValue) {
+                defaultValue = route->defaultLanguage;
+            }
+            if ((lang = httpGetLanguage(stream, route->languages, defaultValue)) != 0) {
+                mprPutStringToBuf(buf, lang->suffix);
+            } else {
+                mprPutStringToBuf(buf, defaultValue);
+            }
+
+        } else if (scaselessmatch(value, "languageDir")) {
+            lang = httpGetLanguage(stream, route->languages, 0);
+            if (!defaultValue) {
+                defaultValue = ".";
+            }
+            mprPutStringToBuf(buf, lang ? lang->path : defaultValue);
+
+        } else if (smatch(value, "host")) {
+            mprPutStringToBuf(buf, httpFormatUri(0, uri->host, uri->port, 0, 0, 0, 0));
+
+        } else if (smatch(value, "method")) {
+            mprPutStringToBuf(buf, rx->method);
+
+        } else if (smatch(value, "origin")) {
+            if (rx->origin) {
+                mprPutStringToBuf(buf, rx->origin);
+            } else {
+                mprPutStringToBuf(buf, httpFormatUri(rx->parsedUri->scheme, uri->host, uri->port, 0, 0, 0, 0));
+            }
+
+        } else if (smatch(value, "originalUri")) {
+            mprPutStringToBuf(buf, rx->originalUri);
+
+        } else if (smatch(value, "pathInfo")) {
+            mprPutStringToBuf(buf, rx->pathInfo);
+
+        } else if (smatch(value, "prefix")) {
+            mprPutStringToBuf(buf, route->prefix);
+
+        } else if (smatch(value, "query")) {
+            mprPutStringToBuf(buf, uri->query);
+
+        } else if (smatch(value, "reference")) {
+            mprPutStringToBuf(buf, uri->reference);
+
+        } else if (smatch(value, "scheme")) {
+            if (uri->scheme) {
+                mprPutStringToBuf(buf, uri->scheme);
+            } else{
+                mprPutStringToBuf(buf, (stream->secure) ? "https" : "http");
+            }
+
+        } else if (smatch(value, "scriptName")) {
+            mprPutStringToBuf(buf, rx->scriptName);
+
+        } else if (smatch(value, "serverAddress")) {
+            /* Pure IP address, no port. See "serverPort" */
+            mprPutStringToBuf(buf, stream->sock->acceptIp);
+
+        } else if (smatch(value, "serverPort")) {
+            mprPutIntToBuf(buf, stream->sock->acceptPort);
+
+        } else if (smatch(value, "uri")) {
+            mprPutStringToBuf(buf, rx->uri);
+        }
+
+    } else if (smatch(key, "ssl")) {
+        value = stok(value, "=", &defaultValue);
+        if (smatch(value, "state")) {
+            mprPutStringToBuf(buf, mprGetSocketState(stream->sock));
+        } else {
+            state = mprGetSocketState(stream->sock);
+            mprPutStringToBuf(buf, getSslStateField(state, value));
+        }
+    }
 }
 
 
 /*
-    Replace text using pcre regular expression match indexes
+    Return the value of a whole field in a TLS state string of the form "KEY=value,KEY=value". The providers escape
+    values so they contain no "," or "=". A name matches only at the start of a field.
  */
-static char *expandPatternTokens(cchar *str, cchar *replacement, int *matches, int matchCount)
+static char *getSslStateField(cchar *state, cchar *name)
 {
-    MprBuf *result;
-    cchar  *end, *cp, *lastReplace;
-    ssize  len;
-    int    submatch;
+    cchar *cp, *end;
+    ssize len;
 
-    assert(str);
-    assert(replacement);
-    assert(matches);
-
-    result = mprCreateBuf(-1, -1);
-    lastReplace = replacement;
-    len = slen(str);
-    end = &replacement[slen(replacement)];
-
-    for (cp = replacement; cp < end; ) {
-        if (*cp == '$') {
-            if (lastReplace < cp) {
-                mprPutSubStringToBuf(result, lastReplace, (int) (cp - lastReplace));
-            }
-            switch (*++cp) {
-            case '$':
-                mprPutCharToBuf(result, '$');
-                break;
-            case '&':
-                /* Replace the matched string */
-                if (matchCount > 0 && matchInBounds(len, matches[0], matches[1])) {
-                    mprPutSubStringToBuf(result, &str[matches[0]], matches[1] - matches[0]);
-                }
-                break;
-            case '`':
-                /* Insert the portion that preceeds the matched string */
-                if (matchCount > 0 && matchInBounds(len, 0, matches[0])) {
-                    mprPutSubStringToBuf(result, str, matches[0]);
-                }
-                break;
-            case '\'':
-                /* Insert the portion that follows the matched string */
-                if (matchCount > 0 && matchInBounds(len, matches[1], len)) {
-                    mprPutSubStringToBuf(result, &str[matches[1]], len - matches[1]);
-                }
-                break;
-            default:
-                /* Insert the nth submatch */
-                if (isdigit((uchar) * cp)) {
-                    submatch = (int) atoi(cp);
-                    while (isdigit((uchar) * ++cp))
-                        ;
-                    cp--;
-                    if (submatch < matchCount) {
-                        submatch *= 2;
-                        if (matchInBounds(len, matches[submatch], matches[submatch + 1])) {
-                            mprPutSubStringToBuf(result, &str[matches[submatch]],
-                                                 matches[submatch + 1] - matches[submatch]);
-                        }
-                    }
-                } else {
-                    mprDebug("http route", 5, "Bad replacement $ specification in page");
-                    return 0;
-                }
-            }
-            lastReplace = cp + 1;
+    if (!state || !name || (len = slen(name)) == 0) {
+        return 0;
+    }
+    for (cp = state; *cp; cp = end + 1) {
+        end = schr(cp, ',');
+        if (sncmp(cp, name, len) == 0 && cp[len] == '=') {
+            cp += len + 1;
+            return end ? snclone(cp, end - cp) : sclone(cp);
         }
-        cp++;
+        if (!end) {
+            break;
+        }
     }
-    if (lastReplace < cp && lastReplace < end) {
-        mprPutSubStringToBuf(result, lastReplace, (int) (cp - lastReplace));
-    }
-    mprAddNullToBuf(result);
-    return sclone(mprGetBufStart(result));
+    return 0;
+}
+
+
+PUBLIC char *httpExpandVars(HttpStream *stream, cchar *str)
+{
+    return expandRequestTokens(stream, stemplate(str, stream->rx->route->vars));
 }
 
 
@@ -24922,6 +26154,7 @@ PUBLIC bool httpTokenizev(HttpRoute *route, cchar *line, cchar *fmt, va_list arg
     MprList *list;
     cchar   *f;
     char    *tok, *etok, *value, *word, *end;
+    bool    flag;
     int     quote;
 
     assert(route);
@@ -24981,7 +26214,11 @@ PUBLIC bool httpTokenizev(HttpRoute *route, cchar *line, cchar *fmt, va_list arg
                 }
                 break;
             case 'B':
-                *va_arg(args, bool*) = httpGetBoolToken(tok);
+                if (httpParseBoolToken(tok, &flag) < 0) {
+                    mprDebug("http route", 5, "Bad boolean value \"%s\"", tok);
+                    return 0;
+                }
+                *va_arg(args, bool*) = flag;
                 break;
             case 'N':
                 *va_arg(args, int*) = (int) stoi(tok);
@@ -25062,10 +26299,27 @@ PUBLIC bool httpTokenizev(HttpRoute *route, cchar *line, cchar *fmt, va_list arg
 }
 
 
+PUBLIC int httpParseBoolToken(cchar *tok, bool *value)
+{
+    if (scaselessmatch(tok, "on") || scaselessmatch(tok, "true") || scaselessmatch(tok, "enable") ||
+        scaselessmatch(tok, "yes") || smatch(tok, "1")) {
+        *value = 1;
+        return 0;
+    }
+    if (scaselessmatch(tok, "off") || scaselessmatch(tok, "false") || scaselessmatch(tok, "disable") ||
+        scaselessmatch(tok, "no") || smatch(tok, "0")) {
+        *value = 0;
+        return 0;
+    }
+    return MPR_ERR_BAD_ARGS;
+}
+
+
 PUBLIC bool httpGetBoolToken(cchar *tok)
 {
-    return scaselessmatch(tok, "on") || scaselessmatch(tok, "true") || scaselessmatch(tok, "enable") ||
-           scaselessmatch(tok, "yes") || smatch(tok, "1");
+    bool value;
+
+    return httpParseBoolToken(tok, &value) == 0 && value;
 }
 
 
@@ -25116,15 +26370,15 @@ PUBLIC void httpSetDir(HttpRoute *route, cchar *name, cchar *value)
         route->home = path;
     } else if (smatch(name, "DOCUMENTS")) {
         /*
-            Resolve the documents directory so document containment is tested against the real location.
-            If it cannot be resolved, it may not exist yet, so keep the lexical path. Only the resolved
-            containment test used when following symlinks depends on this.
+            Resolve the documents directory so containment is tested against the real location.
+            If it cannot be resolved, it may not exist yet, so keep the lexical path.
          */
         if ((real = mprGetRealPath(path)) != 0) {
             path = real;
         }
         httpSetRouteVar(route, name, rpath);
         route->documents = path;
+        route->flags |= HTTP_ROUTE_DOCUMENTS_SET;
         route->caseInsensitive = detectCaseInsensitiveDocuments(path);
         applyRouteCase(route);
     }
@@ -25400,6 +26654,7 @@ PUBLIC HttpRx *httpCreateRx(HttpStream *stream)
     }
     rx->stream = stream;
     rx->length = -1;
+    rx->uploadFormLength = -1;
     rx->ifMatch = 1;
     rx->ifModified = 1;
     rx->pathInfo = sclone("/");
@@ -25435,6 +26690,7 @@ static void manageRx(HttpRx *rx, int flags)
         mprMark(rx->extraPath);
         mprMark(rx->files);
         mprMark(rx->headerPacket);
+        mprMark(rx->rejectedLine);
         mprMark(rx->headers);
         mprMark(rx->hostHeader);
         mprMark(rx->ifRange);
@@ -25507,12 +26763,9 @@ PUBLIC void httpCloseRx(HttpStream *stream)
 
 
 /*
-    Account for received body content and enforce the cumulative request body limits.
-    Called from the protocol filters as body data is decoded, so the limits apply regardless of how, or whether, a
-    downstream stage buffers the data. A queue depth cannot serve as this measure: handlers that forward body data
-    straight to a backend (CGI, FastCGI, proxy) and the upload filter, which writes it to disk, never let it
-    accumulate on a queue.
-    Returns true if the body is within the limits, false if a limit error has been raised.
+    Account for received body content and enforce the cumulative request body limits. Called from the protocol filters
+    as body data is decoded, as handlers that forward body data straight to a backend never let it accumulate on a
+    queue. Return true if the body is within the limits, false if a limit error has been raised.
  */
 PUBLIC bool httpCheckBodySize(HttpStream *stream, ssize len)
 {
@@ -25626,13 +26879,16 @@ PUBLIC cchar *httpGetCookie(HttpStream *stream, cchar *name)
         if (cookie == 0 || *cookie == '\0') {
             continue;
         }
-        // RFC 6265 5.2: split at the first "=" only. The value is everything after it.
-        if ((eq = strchr(cookie, '=')) != 0) {
-            *eq = '\0';
-            value = eq + 1;
-        } else {
-            value = "";
+        /*
+            RFC 6265 4.2.1: split a cookie-pair at the first "=". An item without "=" names nothing and must not be read
+            as this cookie with an empty value.
+         */
+        if ((eq = strchr(cookie, '=')) == 0) {
+            continue;
         }
+        *eq = '\0';
+        cookie = strim(cookie, " \t", MPR_TRIM_END);
+        value = eq + 1;
         if (smatch(cookie, name)) {
             value = strim(value, " \t", MPR_TRIM_BOTH);
             len = slen(value);
@@ -25644,6 +26900,47 @@ PUBLIC cchar *httpGetCookie(HttpStream *stream, cchar *name)
         }
     }
     return 0;
+}
+
+
+/*
+    Remove every cookie of the given name from a Cookie header value, splitting and matching exactly as httpGetCookie
+    does.
+ */
+PUBLIC cchar *httpRemoveRequestCookie(cchar *cookies, cchar *name)
+{
+    MprBuf *buf;
+    char   *cookie, *eq, *tok, *work;
+
+    if (cookies == 0) {
+        return 0;
+    }
+    buf = mprCreateBuf(0, 0);
+    work = sclone(cookies);
+    for (tok = work; tok && *tok; ) {
+        cookie = stok(tok, ";", &tok);
+        cookie = strim(cookie, " \t", MPR_TRIM_BOTH);
+        if (cookie == 0 || *cookie == '\0') {
+            continue;
+        }
+        if (name && *name) {
+            // RFC 6265 5.2: the name is everything before the first "="
+            if ((eq = strchr(cookie, '=')) != 0) {
+                *eq = '\0';
+            }
+            if (smatch(strim(cookie, " \t", MPR_TRIM_END), name)) {
+                continue;
+            }
+            if (eq) {
+                *eq = '=';
+            }
+        }
+        if (mprGetBufLength(buf) > 0) {
+            mprPutStringToBuf(buf, "; ");
+        }
+        mprPutStringToBuf(buf, cookie);
+    }
+    return mprGetBufLength(buf) > 0 ? sclone(mprBufToString(buf)) : 0;
 }
 
 
@@ -26017,47 +27314,100 @@ PUBLIC char *httpGetExt(HttpStream *stream)
 
 
 /*
-    Find the first existing file prefix to select a script extension.
-    Skip dotted directories; stop at missing prefixes.
+    Length of the script at the start of the target, or -1 when the target carries no extra path. The script is the
+    shortest leading part that ends in a dotted segment and is not an existing directory, as httpGetExtraPathExt selects
+    the handler. A target that cannot be mapped is split at its first dotted segment.
  */
-PUBLIC char *httpGetExtraPathExt(HttpStream *stream)
+static ssize scriptLength(HttpStream *stream, bool *exists)
 {
     HttpRx  *rx;
     MprPath info;
-    cchar   *target;
-    char    *prefix;
+    cchar   *prefix, *target;
     ssize   len;
     bool    dotted;
 
     rx = stream->rx;
-    if (!rx->route || !rx->route->documents || !rx->target || mprIsPathAbs(rx->target)) {
-        return 0;
-    }
     target = rx->target;
     dotted = 0;
+    *exists = 0;
     for (len = 0; target[len]; len++) {
         if (target[len] == '.') {
             dotted = 1;
         } else if (target[len] == '/') {
             if (dotted && len > 0) {
-                prefix = sjoin(rx->route->documents, "/", snclone(target, len), NULL);
+                if (mprIsPathAbs(target)) {
+                    prefix = snclone(target, len);
+                } else if (rx->route && rx->route->documents) {
+                    prefix = sjoin(rx->route->documents, "/", snclone(target, len), NULL);
+                } else {
+                    return len;
+                }
                 if (mprGetPathInfo(prefix, &info) < 0) {
-                    return 0;
+                    return len;
                 }
                 if (!info.isDir) {
-                    return foldExt(httpGetPathExt(prefix));
+                    *exists = 1;
+                    return len;
                 }
             }
             dotted = 0;
         }
     }
-    return 0;
+    return -1;
 }
 
+
+/*
+    Find the first existing file prefix to select a script extension.
+    Skip dotted directories; stop at missing prefixes.
+ */
+PUBLIC char *httpGetExtraPathExt(HttpStream *stream)
+{
+    HttpRx *rx;
+    ssize  len;
+    bool   exists;
+
+    rx = stream->rx;
+    if (!rx->route || !rx->route->documents || !rx->target) {
+        return 0;
+    }
+    if ((len = scriptLength(stream, &exists)) < 0 || !exists) {
+        return 0;
+    }
+    return foldExt(httpGetPathExt(snclone(rx->target, len)));
+}
+
+
+/* Accept-Language tags considered; the header is client controlled and the tags are sorted */
+#define HTTP_MAX_LANG_TAGS 32
 
 static int compareLang(cvoid *s1, cvoid *s2, void *ctx)
 {
     return scmp(*(char**) s2, *(char**) s1);
+}
+
+
+/*
+    Parse an Accept-Language weight against the RFC 9110 12.4.2 qvalue grammar. Return the weight in thousandths
+    (0-1000), or -1 if not a qvalue. atof() is avoided as it accepts "1e400", "nan" and hex floats.
+ */
+static int parseQValue(cchar *value)
+{
+    int weight, digits;
+
+    if (*value != '0' && *value != '1') {
+        return -1;
+    }
+    weight = (*value++ - '0') * 1000;
+    if (*value == '.') {
+        for (value++, digits = 0; isdigit((uchar) *value) && digits < 3; value++, digits++) {
+            weight += (*value - '0') * (digits == 0 ? 100 : digits == 1 ? 10 : 1);
+        }
+    }
+    if (*value || weight > 1000) {
+        return -1;
+    }
+    return weight;
 }
 
 
@@ -26068,7 +27418,7 @@ PUBLIC HttpLang *httpGetLanguage(HttpStream *stream, MprHash *spoken, cchar *def
     MprList  *list;
     cchar    *accept;
     char     *nextTok, *tok, *quality, *language;
-    int      next;
+    int      count, next, weight;
 
     rx = stream->rx;
     if (rx->lang) {
@@ -26079,16 +27429,33 @@ PUBLIC HttpLang *httpGetLanguage(HttpStream *stream, MprHash *spoken, cchar *def
     }
     list = mprCreateList(-1, MPR_LIST_STABLE);
     if ((accept = httpGetHeader(stream, "Accept-Language")) != 0) {
-        for (tok = stok(sclone(accept), ",", &nextTok); tok; tok = stok(nextTok, ",", &nextTok)) {
-            language = stok(tok, ";q=", &quality);
-            if (quality == 0) {
-                quality = "1";
+        count = 0;
+        for (tok = stok(sclone(accept), ",", &nextTok); tok && count < HTTP_MAX_LANG_TAGS;
+             tok = stok(nextTok, ",", &nextTok)) {
+            if ((language = stok(tok, ";", &quality)) == 0) {
+                continue;
             }
-            mprAddItem(list, sfmt("%03d %s", (int) (atof(quality) * 100), language));
+            language = strim(language, " \t", MPR_TRIM_BOTH);
+            if (*language == '\0') {
+                continue;
+            }
+            weight = 1000;
+            if (quality) {
+                quality = strim(quality, " \t", MPR_TRIM_BOTH);
+                if (sncaselesscmp(quality, "q=", 2) == 0) {
+                    weight = parseQValue(strim(&quality[2], " \t", MPR_TRIM_BOTH));
+                }
+            }
+            count++;
+            if (weight <= 0) {
+                //  A malformed weight is not a qvalue and q=0 means not acceptable (RFC 9110 12.4.2)
+                continue;
+            }
+            mprAddItem(list, sfmt("%04d %s", weight, language));
         }
         mprSortList(list, compareLang, 0);
         for (next = 0; (language = mprGetNextItem(list, &next)) != 0; ) {
-            if ((lang = mprLookupKey(rx->route->languages, &language[4])) != 0) {
+            if ((lang = mprLookupKey(rx->route->languages, &language[5])) != 0) {
                 rx->lang = lang;
                 return lang;
             }
@@ -26103,32 +27470,67 @@ PUBLIC HttpLang *httpGetLanguage(HttpStream *stream, MprHash *spoken, cchar *def
 
 
 /*
-    Trim extra path information after the uri extension. This is used by CGI and PHP only. The strategy is to
-    heuristically find the script name in the uri. This is assumed to be the original uri up to and including
-    first path component containing a "." Any path information after that is regarded as extra path.
-    WARNING: Extra path is an old, unreliable, CGI specific technique. Do not use directories with embedded periods.
+    Split the request into the script and the extra path that follows it. This is used by CGI and FastCGI only.
+    The script is found in the target, the file that is executed, and the path is trimmed by the same extra path,
+    so the script that routing, the CGI variables and the handler see is the one file. A fixed target names no extra
+    path, so the path is then split at its first dotted segment as before.
+    If a guarded route with different access control claims the script path, the request fails with 403.
+    The script's own extension selects the interpreter and must be one the route maps to this handler: a request
+    for "/uploads/img.jpg/x.php" names the document img.jpg, not a PHP script.
+    WARNING: Extra path is an old, unreliable, CGI specific technique.
  */
 PUBLIC void httpTrimExtraPath(HttpStream *stream)
 {
-    HttpRx *rx;
-    char   *cp, *extra;
-    ssize  len;
+    HttpRx    *rx;
+    HttpTx    *tx;
+    HttpRoute *route;
+    HttpStage *handler;
+    char      *cp, *extra;
+    ssize     len, elen;
+    bool      exists;
 
     rx = stream->rx;
-    if (!(rx->flags & (HTTP_OPTIONS | HTTP_TRACE))) {
-        if ((cp = schr(rx->pathInfo, '.')) != 0 && (extra = schr(cp, '/')) != 0) {
-            len = extra - rx->pathInfo;
-            if (0 < len && len < slen(rx->pathInfo)) {
-                rx->extraPath = sclone(&rx->pathInfo[len]);
-                rx->pathInfo = snclone(rx->pathInfo, len);
-                rx->matchCount = 0;
-            }
+    tx = stream->tx;
+    route = rx->route;
+    if (!rx->target || rx->flags & (HTTP_OPTIONS | HTTP_TRACE)) {
+        return;
+    }
+    if ((len = scriptLength(stream, &exists)) > 0 && len < slen(rx->target)) {
+        extra = sclone(&rx->target[len]);
+        rx->target[len] = '\0';
+        elen = slen(extra);
+        if (slen(rx->pathInfo) > elen && sends(rx->pathInfo, extra)) {
+            rx->extraPath = extra;
+            rx->pathInfo = snclone(rx->pathInfo, slen(rx->pathInfo) - elen);
+            rx->matchCount = 0;
         }
-        if ((cp = schr(rx->target, '.')) != 0 && (extra = schr(cp, '/')) != 0) {
-            len = extra - rx->target;
-            if (0 < len && len < slen(rx->target)) {
-                rx->target[len] = '\0';
-            }
+    }
+    if (!rx->extraPath && (cp = schr(rx->pathInfo, '.')) != 0 && (extra = schr(cp, '/')) != 0) {
+        len = extra - rx->pathInfo;
+        if (0 < len && len < slen(rx->pathInfo)) {
+            rx->extraPath = sclone(&rx->pathInfo[len]);
+            rx->pathInfo = snclone(rx->pathInfo, len);
+            rx->matchCount = 0;
+        }
+    }
+    if (rx->extraPath) {
+        //  SECURITY: the script is the resource served, so a route guarding the script must still apply
+        if (httpIsPathGuardedElsewhere(stream, sjoin(rx->scriptName ? rx->scriptName : "", rx->pathInfo, NULL))) {
+            httpError(stream, HTTP_CODE_FORBIDDEN, "Script is guarded by another route");
+            return;
+        }
+    }
+    /*
+        SECURITY: the file executed selects the interpreter, not the last segment of the request, so a route that
+        selects its handler by extension must map the script's extension to this handler
+     */
+    tx->ext = foldExt(httpGetPathExt(rx->target));
+    if (route && !route->handler) {
+        if (!tx->ext || (handler = mprLookupKey(route->extensions, tx->ext)) == 0) {
+            handler = mprLookupKey(route->extensions, "");
+        }
+        if (handler != tx->handler) {
+            httpError(stream, HTTP_CODE_NOT_FOUND, "Script extension is not handled by this route");
         }
     }
 }
@@ -26221,7 +27623,8 @@ PUBLIC void httpParseMethod(HttpStream *stream)
 static cchar *createSecurityToken(HttpStream *stream);
 static void manageSession(HttpSession *sp, int flags);
 static bool validSessionID(cchar *id);
-static bool makeRoomForSession(Http *http, int sessionMax);
+static bool makeRoomForSession(HttpStream *stream, HttpRoute *route);
+static void makeRoomForUser(Http *http, cchar *username, int sessionsPerUserMax);
 
 /************************************* Code ***********************************/
 /*
@@ -26229,13 +27632,15 @@ static bool makeRoomForSession(Http *http, int sessionMax);
  */
 static int cookieFlags(HttpStream *stream, HttpRoute *route)
 {
-    int flags;
+    bool    secure;
+    int     flags;
 
+    secure = httpIsCookieSecure(stream);
     flags = (route->flags & HTTP_ROUTE_VISIBLE_SESSION) ? 0 : HTTP_COOKIE_HTTP;
-    if (stream->secure) {
+    if (secure) {
         flags |= HTTP_COOKIE_SECURE;
     }
-    if ((route->flags & HTTP_ROUTE_NONE_COOKIE) && stream->secure) {
+    if ((route->flags & HTTP_ROUTE_NONE_COOKIE) && secure) {
         flags |= HTTP_COOKIE_SAME_NONE;
     } else if (route->flags & HTTP_ROUTE_STRICT_COOKIE) {
         flags |= HTTP_COOKIE_SAME_STRICT;
@@ -26319,6 +27724,19 @@ PUBLIC HttpSession *httpCreateSession(HttpStream *stream)
 }
 
 
+PUBLIC HttpSession *httpCreateUserSession(HttpStream *stream, cchar *username)
+{
+    Http *http;
+
+    http = stream->http;
+    httpDestroySession(stream);
+    lock(http);
+    makeRoomForUser(http, username, stream->rx->route->limits->sessionsPerUserMax);
+    unlock(http);
+    return httpGetSession(stream, 1);
+}
+
+
 PUBLIC void httpSetSessionNotify(MprCacheProc callback)
 {
     mprSetCacheNotify(HTTP->sessionCache, callback);
@@ -26359,34 +27777,237 @@ static void manageSession(HttpSession *sp, int flags)
 }
 
 
-static bool isAnonymousSession(MprCache *cache, cchar *key, cchar *data, void *arg)
-{
-    MprHash *vars;
+/*
+    Select sessions to evict. Null fields match any session.
+ */
+typedef struct SessionMatch {
+    cchar   *ip;                                //  Client address that created the session
+    cchar   *scope;                             //  Limits that admitted the session
+    bool    anonymous;                          //  Match only sessions that have not authenticated
+} SessionMatch;
 
-    return (vars = mprDeserialize(data)) == 0 || mprLookupKey(vars, HTTP_SESSION_USERNAME) == 0;
+
+/*
+    The live sessions in a scope and the number of those held by each client address
+ */
+typedef struct SessionTally {
+    cchar   *scope;
+    int     count;
+    MprHash *clients;
+} SessionTally;
+
+
+/*
+    Identify the limits that admit a session. Routes share a limits object until one graduates its own.
+ */
+static cchar *sessionScope(HttpRoute *route)
+{
+    return sfmt("%p", route->limits);
+}
+
+
+static bool matchSession(MprCache *cache, cchar *key, cchar *data, void *arg)
+{
+    SessionMatch *match;
+    MprHash      *vars;
+
+    match = arg;
+    if ((vars = mprDeserialize(data)) == 0) {
+        return 1;
+    }
+    if (match->scope && !smatch(mprLookupKey(vars, HTTP_SESSION_SCOPE), match->scope)) {
+        return 0;
+    }
+    if (match->ip && !smatch(mprLookupKey(vars, HTTP_SESSION_IP), match->ip)) {
+        return 0;
+    }
+    return !match->anonymous || mprLookupKey(vars, HTTP_SESSION_USERNAME) == 0;
+}
+
+
+typedef struct UserSessions {
+    cchar *username;
+    int count;
+} UserSessions;
+
+
+static bool isUserSession(MprCache *cache, cchar *key, cchar *data, void *arg)
+{
+    UserSessions *user;
+    MprHash      *vars;
+
+    user = (UserSessions*) arg;
+    if ((vars = mprDeserialize(data)) == 0) {
+        return 0;
+    }
+    return smatch(mprLookupKey(vars, HTTP_SESSION_USERNAME), user->username);
 }
 
 
 /*
-    Evict the least recently used anonymous session, then any session, to make room. Requires the HTTP lock; return
-    false if none can be evicted.
+    Eviction filter that counts the sessions of a user and accepts none
  */
-static bool makeRoomForSession(Http *http, int sessionMax)
+static bool countUserSession(MprCache *cache, cchar *key, cchar *data, void *arg)
 {
-    int activeSessions;
+    if (isUserSession(cache, key, data, arg)) {
+        ((UserSessions*) arg)->count++;
+    }
+    return 0;
+}
 
-    if (sessionMax <= 0) {
+
+/*
+    Evict the user's least recently used sessions until one more fits within the per-user limit, so a user displaces
+    their own sessions first. Requires the HTTP lock.
+ */
+static void makeRoomForUser(Http *http, cchar *username, int sessionsPerUserMax)
+{
+    UserSessions user;
+
+    if (sessionsPerUserMax <= 0 || username == 0) {
+        return;
+    }
+    user.username = username;
+    for (;;) {
+        user.count = 0;
+        //  The counting filter accepts nothing, so a true result means an expired session was removed: count again
+        if (mprEvictCache(http->sessionCache, countUserSession, &user)) {
+            continue;
+        }
+        if (user.count < sessionsPerUserMax || !mprEvictCache(http->sessionCache, isUserSession, &user)) {
+            break;
+        }
+    }
+}
+
+
+/*
+    Never selects a session. It tallies as a side effect so the cache is walked without a cache API to count.
+ */
+static bool tallySession(MprCache *cache, cchar *key, cchar *data, void *arg)
+{
+    SessionTally *tally;
+    MprHash      *vars;
+    cchar        *ip;
+
+    tally = arg;
+    if ((vars = mprDeserialize(data)) == 0) {
+        if (!tally->scope) {
+            tally->count++;
+        }
         return 0;
     }
-    mprGetCacheStats(http->sessionCache, &activeSessions, NULL);
-    while (activeSessions >= sessionMax) {
-        if (!mprEvictCache(http->sessionCache, isAnonymousSession, 0) &&
-            !mprEvictCache(http->sessionCache, 0, 0)) {
+    if (tally->scope && !smatch(mprLookupKey(vars, HTTP_SESSION_SCOPE), tally->scope)) {
+        return 0;
+    }
+    tally->count++;
+    if ((ip = mprLookupKey(vars, HTTP_SESSION_IP)) != 0) {
+        mprAddKey(tally->clients, ip, (void*) ((ssize) mprLookupKey(tally->clients, ip) + 1));
+    }
+    return 0;
+}
+
+
+/*
+    Count the live sessions in the scope (null for all) and tally them by client address. Walk again if the cache
+    removed an expired item and stopped.
+ */
+static void tallySessions(MprCache *cache, cchar *scope, SessionTally *tally)
+{
+    do {
+        tally->scope = scope;
+        tally->count = 0;
+        tally->clients = mprCreateHash(0, MPR_HASH_STATIC_VALUES);
+    } while (mprEvictCache(cache, tallySession, tally));
+}
+
+
+/*
+    Return the client address holding the most sessions, or null if no client holds more than one
+ */
+static cchar *heaviestClient(SessionTally *tally)
+{
+    MprKey *kp;
+    cchar  *ip;
+    ssize  most;
+
+    ip = 0;
+    most = 1;
+    for (kp = 0; (kp = mprGetNextKey(tally->clients, kp)) != 0; ) {
+        if ((ssize) kp->data > most) {
+            most = (ssize) kp->data;
+            ip = kp->key;
+        }
+    }
+    return ip;
+}
+
+
+/*
+    Evict one session within the scope (null for any). Prefer the client holding the most sessions, and an anonymous
+    session over an authenticated one, evicting the least recently accessed.
+ */
+static bool evictSession(MprCache *cache, cchar *scope, SessionTally *tally)
+{
+    SessionMatch match;
+    cchar        *heaviest;
+    int          pass;
+
+    heaviest = heaviestClient(tally);
+    for (pass = 0; pass < 4; pass++) {
+        if (pass < 2 && !heaviest) {
+            continue;
+        }
+        match = (SessionMatch) { (pass < 2) ? heaviest : 0, scope, (pass % 2) == 0 };
+        if (mprEvictCache(cache, matchSession, &match)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+/*
+    Evict from the scope (null for the whole table) until it holds fewer than max sessions
+ */
+static bool makeRoomInScope(MprCache *cache, cchar *scope, int max)
+{
+    SessionTally tally;
+    int          active;
+
+    //  A scope never holds more sessions than the table, so skip the walk while the table has room
+    mprGetCacheStats(cache, &active, NULL);
+    if (active < max) {
+        return 1;
+    }
+    for (tallySessions(cache, scope, &tally); tally.count >= max; tallySessions(cache, scope, &tally)) {
+        if (!evictSession(cache, scope, &tally)) {
             return 0;
         }
-        mprGetCacheStats(http->sessionCache, &activeSessions, NULL);
     }
     return 1;
+}
+
+
+/*
+    Make room for one more session. The host LimitSessions bounds the table, a route LimitSessions only the sessions
+    created under its limits. Requires the HTTP lock; return false if none can be evicted.
+ */
+static bool makeRoomForSession(HttpStream *stream, HttpRoute *route)
+{
+    MprCache *cache;
+    int      hostMax, routeMax;
+
+    cache = stream->http->sessionCache;
+    routeMax = route->limits->sessionMax;
+    hostMax = (stream->host && stream->host->defaultRoute) ? stream->host->defaultRoute->limits->sessionMax : routeMax;
+    if (hostMax <= 0 || routeMax <= 0) {
+        return 0;
+    }
+    if (!makeRoomInScope(cache, 0, hostMax)) {
+        return 0;
+    }
+    return routeMax >= hostMax || makeRoomInScope(cache, sessionScope(route), routeMax);
 }
 
 
@@ -26434,7 +28055,7 @@ PUBLIC HttpSession *httpGetSession(HttpStream *stream, int create)
                 return 0;
             }
 
-            if (!makeRoomForSession(http, route->limits->sessionMax)) {
+            if (!makeRoomForSession(stream, route)) {
                 mprGetCacheStats(http->sessionCache, &activeSessions, NULL);
                 unlock(http);
                 httpLimitError(stream, HTTP_CODE_SERVICE_UNAVAILABLE,
@@ -26444,6 +28065,11 @@ PUBLIC HttpSession *httpGetSession(HttpStream *stream, int create)
             unlock(http);
 
             rx->session = allocSessionObj(stream, id, NULL);
+            //  Not marked dirty: stored only with the variables the caller sets
+            if (stream->ip) {
+                mprAddKey(rx->session->data, HTTP_SESSION_IP, sclone(stream->ip));
+            }
+            mprAddKey(rx->session->data, HTTP_SESSION_SCOPE, sessionScope(route));
             rx->traceId = sfmt("%d-%d-%llu-%d", addressSeqno, rx->session->seqno, stream->net->seqno, rx->seqno);
             flags = cookieFlags(stream, route);
             cookie = route->cookie ? route->cookie : HTTP_SESSION_COOKIE;
@@ -26693,10 +28319,7 @@ PUBLIC cchar *httpGetSecurityToken(HttpStream *stream, bool recreate)
         rx->securityToken = (char*) httpGetSessionVar(stream, ME_XSRF_COOKIE, 0);
     }
     if (rx->securityToken == 0) {
-        /*
-            May be null when the system random source is unavailable. Do not store or return a
-            substitute. A predictable CSRF token is worse than none.
-         */
+        // Null when the random source is unavailable: never substitute a predictable token
         if (createSecurityToken(stream) == 0) {
             return 0;
         }
@@ -27016,6 +28639,7 @@ PUBLIC HttpStream *httpCreateStream(HttpNet *net, bool peerCreated)
     stream->http = http;
     stream->port = -1;
     stream->started = http->now;
+    stream->parseStarted = http->now;
     stream->lastActivity = http->now;
     stream->net = net;
     stream->endpoint = net->endpoint;
@@ -27033,10 +28657,10 @@ PUBLIC HttpStream *httpCreateStream(HttpNet *net, bool peerCreated)
 
 #if ME_HTTP_HTTP2
     stream->h2State = HTTP2_STATE_IDLE;
-    if (!peerCreated && ((net->ownStreams >= stream->limits->txStreamsMax) ||
+    if (!peerCreated && ((net->ownStreams >= net->peerStreamsMax) ||
                          (net->ownStreams >= stream->limits->streamsMax))) {
         httpNetError(net, "Attempting to create too many streams for network connection: %d/%d/%d", net->ownStreams,
-                     stream->limits->txStreamsMax, stream->limits->streamsMax);
+                     net->peerStreamsMax, stream->limits->streamsMax);
         return 0;
     }
 #endif
@@ -27220,6 +28844,7 @@ static void prepareStream(HttpStream *stream, MprHash *headers)
         stream->timeoutEvent = 0;
     }
     stream->started = stream->http->now;
+    stream->parseStarted = 0;
     stream->lastActivity = stream->http->now;
     stream->error = 0;
     stream->errorMsg = 0;
@@ -27359,7 +28984,7 @@ static void streamTimeout(HttpStream *stream, MprEvent *mprEvent)
             For HTTP/2, we error and complete the stream and keep the connection open
             For HTTP/1, we close the connection as the request is partially complete
          */
-        status = HTTP_CODE_REQUEST_TIMEOUT | (stream->net->protocol < 2 ? HTTP_CLOSE : 0);
+        status = HTTP_CODE_REQUEST_TIMEOUT | ((!stream->net || stream->net->protocol < 2) ? HTTP_CLOSE : 0);
         httpError(stream, status, "%s", msg ? msg : "Timeout");
     }
 }
@@ -27743,6 +29368,21 @@ PUBLIC void httpAddInputEndPacket(HttpStream *stream, HttpQueue *q)
     }
 }
 
+PUBLIC void httpAddInputEndAtEof(HttpStream *stream, HttpQueue *q)
+{
+    HttpRx    *rx;
+    MprSocket *sock;
+
+    rx = stream->rx;
+    sock = stream->net->sock;
+    if (!rx->inputEnded && !stream->upgraded && rx->chunkState == HTTP_CHUNK_UNCHUNKED && rx->remainingContent > 0 &&
+        sock && (sock->flags & MPR_SOCKET_ERROR)) {
+        httpError(stream, HTTP_CODE_COMMS_ERROR, "Incomplete body: connection ended with an error");
+        return;
+    }
+    httpAddInputEndPacket(stream, q);
+}
+
 /*
     Copyright (c) Embedthis Pty Ltd. All Rights Reserved.
     This software is distributed under a commercial license. Consult the LICENSE.md
@@ -27805,9 +29445,8 @@ static void incomingTail(HttpQueue *q, HttpPacket *packet)
     stream->lastActivity = stream->http->now;
 
     /*
-        The rxBodySize and rxFormSize limits are enforced by httpCheckBodySize as the protocol filters decode body
-        data. They cannot be enforced from a queue depth: for a streaming consumer, the depth here never rises above
-        the packet in flight.
+        The rxBodySize and rxFormSize limits are enforced by httpCheckBodySize as the protocol filters decode body data.
+        A queue depth cannot enforce them for a streaming consumer.
      */
     if (rx->upload && count >= stream->limits->uploadSize && stream->limits->uploadSize != HTTP_UNLIMITED) {
         httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
@@ -27816,7 +29455,7 @@ static void incomingTail(HttpQueue *q, HttpPacket *packet)
     } else {
         httpDefaultIncoming(q, packet);
         if (q->net->eof) {
-            httpAddInputEndPacket(stream, q);
+            httpAddInputEndAtEof(stream, q);
         }
     }
 }
@@ -27882,6 +29521,10 @@ static void outgoingTail(HttpQueue *q, HttpPacket *packet)
             httpPutForService(q, createAltBodyPacket(q), 1);
         }
     }
+    if ((tx->flags & HTTP_TX_NO_BODY) && (packet->flags & HTTP_PACKET_DATA)) {
+        //  Handler output written after the headers were prepared, such as a CGI body for HEAD
+        return;
+    }
     if (packet->flags & HTTP_PACKET_DATA) {
         tx->bytesWritten += httpGetPacketLength(packet);
         if (tx->bytesWritten > stream->limits->txBodySize) {
@@ -27893,7 +29536,7 @@ static void outgoingTail(HttpQueue *q, HttpPacket *packet)
     /*
         Optimization if the http filter is empty to process immediately
      */
-    if (q->count == 0 && willQueueAcceptPacket(q, packet)) {
+    if (!q->first && willQueueAcceptPacket(q, packet)) {
         //  Onto the HttpFilter
         httpPutPacket(q->net->outputq, packet);
     } else {
@@ -28286,7 +29929,8 @@ PUBLIC void httpLogCompleteRequest(HttpStream *stream)
     /* Write common access records at the configured result level; other formatters use the context level. */
     type = (stream->trace->formatter == httpCommonFormatter) ? "result" : "context";
     elapsed = mprGetTicks() - stream->started;
-    if (httpTracing(stream->net)) {
+    //  Test the stream's trace: a Route or VirtualHost TraceLog is not the trace the connection was accepted with
+    if (stream->trace->level > 0) {
         if (httpShouldTrace(stream->trace, type)) {
             lock(stream->trace);
             stream->trace->source = httpGetTraceSource(stream->net, stream);
@@ -28592,12 +30236,9 @@ static cchar *getTraceTag(cchar *event, cchar *type)
 
 
 /*
-    The single choke point through which attacker-influenced text reaches a trace line.
-
-    Escapes every byte that carries structure in a log line rather than data. CR and LF forge whole
-    entries (CWE-117). The double quote is escaped because the common (NCSA) format delimits the
-    request line and header values with quotes, so an unescaped quote inside one closes its field
-    early and the rest is read as further fields. A header value may legally contain a quote.
+    The single choke point through which attacker-influenced text reaches a trace line. Escapes every byte that carries
+    structure in a log line: CR and LF (forged entries, CWE-117), the double quote (delimits fields in the NCSA format)
+    and bytes above DEL (obs-text and C1 terminal controls). A log line is therefore printable ASCII.
  */
 static void putEscaped(MprBuf *buf, cchar *str)
 {
@@ -28614,7 +30255,7 @@ static void putEscaped(MprBuf *buf, cchar *str)
             mprPutStringToBuf(buf, "\\\"");
         } else if (*cp == '\\') {
             mprPutStringToBuf(buf, "\\\\");
-        } else if ((uchar) * cp < 0x20 || (uchar) * cp == 0x7f) {
+        } else if ((uchar) * cp < 0x20 || (uchar) * cp >= 0x7f) {
             mprPutToBuf(buf, "\\x%02x", (uchar) * cp);
         } else {
             mprPutCharToBuf(buf, *cp);
@@ -28712,7 +30353,11 @@ PUBLIC void httpCommonFormatter(HttpTrace *trace, cchar *event, cchar *type, int
             break;
 
         case 'r':                           /* First line of request */
-            putEscaped(buf, sfmt("%s %s %s", rx->method, rx->uri, httpGetProtocol(stream->net)));
+            if (rx->method && rx->uri) {
+                putEscaped(buf, sfmt("%s %s %s", rx->method, rx->uri, httpGetProtocol(stream->net)));
+            } else {
+                putEscaped(buf, rx->rejectedLine ? rx->rejectedLine : "-");
+            }
             break;
 
         case 's':                           /* Response code */
@@ -28775,12 +30420,27 @@ PUBLIC void httpCommonFormatter(HttpTrace *trace, cchar *event, cchar *type, int
 
 /************************************** TraceLogFile **************************/
 
+/*
+    A trace cloned from another (Trace, Proxy, ProxyTrace) shares its parent's log file. The trace that opened the
+    file owns it: only the owner closes, rotates and reopens it, and every clone writes through the owner.
+ */
+static HttpTrace *getTraceOwner(HttpTrace *trace)
+{
+    while (trace->parent && trace->path && smatch(trace->parent->path, trace->path)) {
+        trace = trace->parent;
+    }
+    return trace;
+}
+
+
 static int backupTraceLogFile(HttpTrace *trace)
 {
     MprPath info;
+    bool    rotated;
 
-    //  A trace with no path writes to the MPR log and has nothing to back up
-    if (!trace->path || trace->file == MPR->logFile) {
+    trace = getTraceOwner(trace);
+    //  A trace with no path writes to the MPR log and has nothing to back up, and a pending restart is already decided
+    if (!trace->path || trace->file == MPR->logFile || trace->restart) {
         return 0;
     }
     /*
@@ -28788,10 +30448,6 @@ static int backupTraceLogFile(HttpTrace *trace)
      */
     if (trace->size > 0 || (trace->flags & MPR_LOG_ANEW)) {
         lock(trace);
-        if (trace->path && trace->parent && smatch(trace->parent->path, trace->path)) {
-            unlock(trace);
-            return backupTraceLogFile(trace->parent);
-        }
         mprGetPathInfo(trace->path, &info);
         if (info.valid && ((trace->flags & MPR_LOG_ANEW) || (trace->size > 0 && info.size > trace->size))) {
             if (trace->file) {
@@ -28799,9 +30455,20 @@ static int backupTraceLogFile(HttpTrace *trace)
                 trace->file = 0;
             }
             if (trace->backupCount > 0) {
-                mprBackupLog(trace->path, trace->backupCount);
+                rotated = mprBackupLog(trace->path, trace->backupCount) == 0;
             } else {
-                mprDeletePath(trace->path);
+                rotated = mprDeletePath(trace->path) == 0;
+            }
+            if (!rotated) {
+                /*
+                    The directory refuses rename and unlink, typically because the server account owns the log but not
+                    its directory after the privilege drop. Restart the log in place: mprOpenLogFile truncates through
+                    the held descriptor, which needs no directory permission.
+                 */
+                mprLog("error http trace", 0, "Cannot rotate trace log %s, errno %d. Restarting it in place to keep "
+                       "the size cap. Give the server account write access to the log directory.", trace->path,
+                       mprGetOsError());
+                trace->restart = 1;
             }
         }
         unlock(trace);
@@ -28824,12 +30491,13 @@ PUBLIC int httpOpenTraceLogFile(HttpTrace *trace)
         } else {
             backupTraceLogFile(trace);
             mode = O_CREAT | O_WRONLY | O_TEXT | O_NOFOLLOW;
-            mode |= (trace->flags & MPR_LOG_ANEW) ? O_TRUNC : O_APPEND;
+            mode |= ((trace->flags & MPR_LOG_ANEW) || trace->restart) ? O_TRUNC : O_APPEND;
+            trace->restart = 0;
             if (smatch(trace->path, "stdout")) {
                 file = MPR->stdOutput;
             } else if (smatch(trace->path, "stderr")) {
                 file = MPR->stdError;
-            } else if ((file = mprOpenFile(trace->path, mode, 0600)) == 0) {
+            } else if ((file = mprOpenLogFile(trace->path, mode)) == 0) {
                 mprLog("error http trace", 0, "Cannot open log file %s", trace->path);
                 return MPR_ERR_CANT_OPEN;
             }
@@ -28916,6 +30584,7 @@ PUBLIC int httpSetTraceLogFile(HttpTrace *trace, cchar *path, ssize size, int ba
  */
 PUBLIC void httpWriteTraceLogFile(HttpTrace *trace, cchar *buf, ssize len)
 {
+    trace = getTraceOwner(trace);
     lock(trace);
     if ((++trace->backupCheck % 50) == 0) {
         backupTraceLogFile(trace);
@@ -29118,11 +30787,18 @@ static void traceQueues(HttpStream *stream, MprBuf *buf)
 
 #include    "http.h"
 
+#if MACOSX
+    #include    <sys/attr.h>
+#elif LINUX
+    #include    <sys/vfs.h>
+#endif
+
 /***************************** Forward Declarations ***************************/
 
 static void checkFinalized(HttpStream *stream);
 static bool flushPipe(HttpQueue *q, int flags);
 static void manageTx(HttpTx *tx, int flags);
+static void removeConnectionFields(HttpStream *stream);
 static bool validHeader(HttpStream *stream, cchar *key, cchar *value);
 
 /*********************************** Code *************************************/
@@ -29206,17 +30882,33 @@ static void manageTx(HttpTx *tx, int flags)
  */
 static bool validHeader(HttpStream *stream, cchar *key, cchar *value)
 {
-    cchar *cp;
-
     if (!httpIsToken(*key == ':' ? &key[1] : key)) {
         httpLogStream(stream, "tx.header.error", "error", "msg:Discarded header with an invalid name, key:%s",
                       ssplit(sclone(key), "\r\n", NULL));
         return 0;
     }
-    for (cp = value; *cp; cp++) {
-        if (iscntrl((uchar) * cp) && *cp != '\t') {
-            httpLogStream(stream, "tx.header.error", "error",
-                          "msg:Discarded header with a control character in the value, key:%s", key);
+    if (!httpIsFieldValue(value)) {
+        httpLogStream(stream, "tx.header.error", "error",
+                      "msg:Discarded header with a control character in the value, key:%s", key);
+        return 0;
+    }
+    return 1;
+}
+
+
+/*
+    RFC 9110 5.5: a field value excludes control characters other than HTAB. Bytes 0x80 and above are allowed.
+    This is the single field value rule for HTTP/1 and HTTP/2 parsing and for header output.
+ */
+PUBLIC bool httpIsFieldValue(cchar *value)
+{
+    cuchar *cp;
+
+    if (!value) {
+        return 0;
+    }
+    for (cp = (cuchar*) value; *cp; cp++) {
+        if ((*cp < 0x20 && *cp != '\t') || *cp == 0x7f) {
             return 0;
         }
     }
@@ -29681,10 +31373,7 @@ PUBLIC void httpOmitBody(HttpStream *stream)
 }
 
 
-/*
-    Percent-encode the bytes that may not appear in a URI. Existing escapes are kept.
- */
-static char *escapeRedirectTarget(cchar *uri)
+PUBLIC char *httpEscapeUriTarget(cchar *uri)
 {
     MprBuf *buf;
     cchar  *cp;
@@ -29726,6 +31415,18 @@ static void sendRedirect(HttpStream *stream, int status, cchar *targetUri, bool 
     if (HTTP->redirectCallback) {
         targetUri = (HTTP->redirectCallback)(stream, &status, targetUri);
     }
+    /*
+        A target that cannot be parsed is an error. Never fall back to the request URI, which carries the client Host.
+     */
+    if (expand) {
+        link = httpLinkUri(stream, targetUri, 0);
+    } else {
+        link = httpCreateUri(httpEscapeUriTarget(targetUri), 0);
+    }
+    if (link == 0 || !link->valid) {
+        httpError(stream, HTTP_CODE_BAD_GATEWAY, "Invalid redirect target");
+        return;
+    }
     tx->status = status;
     msg = httpLookupStatus(status);
 
@@ -29751,14 +31452,8 @@ static void sendRedirect(HttpStream *stream, int status, cchar *targetUri, bool 
         Resolve redirects against the request URI. Without a canonical host, keep relative targets relative to avoid
         trusting client Host.
      */
-    if (expand) {
-        link = httpLinkUri(stream, targetUri, 0);
-    } else if ((link = httpCreateUri(escapeRedirectTarget(targetUri), 0)) == 0 || !link->valid) {
-        httpError(stream, HTTP_CODE_BAD_GATEWAY, "Invalid redirect target");
-        return;
-    }
     location = httpResolveUri(stream, base, link);
-    if (!canonical && link && link->valid && !link->scheme && !link->host && !link->port) {
+    if (!canonical && !link->scheme && !link->host && !link->port) {
         location = httpCloneUri(location, 0);
         location->scheme = 0;
         location->host = 0;
@@ -29840,7 +31535,7 @@ PUBLIC void httpSetCookie(HttpStream *stream, cchar *name, cchar *value, cchar *
     } else {
         expires = expiresAtt = "";
     }
-    secure = (stream->secure & (flags & HTTP_COOKIE_SECURE)) ? "; secure" : "";
+    secure = ((flags & HTTP_COOKIE_SECURE) && httpIsCookieSecure(stream)) ? "; secure" : "";
     httpOnly = (flags & HTTP_COOKIE_HTTP) ?  "; httponly" : "";
     sameSite = "";
     if (flags & HTTP_COOKIE_SAME_NONE) {
@@ -30006,6 +31701,61 @@ static void addClientCacheHeaders(HttpStream *stream)
 }
 
 
+/*
+    A response to an authenticated request is for that requester only. Without a caching policy a shared cache could
+    store it, as RFC 9111 3.5 protects only requests carrying Authorization and not session cookies.
+ */
+static bool hasCachePolicy(cchar *value)
+{
+    cchar *cp;
+    ssize len;
+    bool  qualified;
+
+    for (cp = value; *cp; ) {
+        cp += strspn(cp, ", \t");
+        len = strcspn(cp, "=, \t");
+        cp += len;
+        qualified = 0;
+        if (*cp == '=') {
+            cp++;
+            if (*cp == '"') {
+                cp++;
+                cp += strcspn(cp, "\"");
+                if (*cp) {
+                    cp++;
+                }
+                qualified = 1;
+            } else {
+                cp += strcspn(cp, ",");
+            }
+        }
+        if (len > 0 && !qualified) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+/*
+    A directive that only names fields, such as the no-cache="set-cookie" that httpSetCookie adds, says nothing
+    about storing the rest of the response, so the response is still marked private.
+ */
+static void addPrivateCacheHeaders(HttpStream *stream)
+{
+    cchar *value;
+
+    if (!stream->rx->authenticated) {
+        return;
+    }
+    if ((value = mprLookupKey(stream->tx->headers, "Cache-Control")) != 0 && hasCachePolicy(value)) {
+        return;
+    }
+    httpAppendHeaderString(stream, "Cache-Control", "private");
+    httpAppendHeaderString(stream, "Vary", "Authorization, Cookie");
+}
+
+
 PUBLIC void httpPrepareHeaders(HttpStream *stream)
 {
     HttpRx      *rx;
@@ -30075,8 +31825,9 @@ PUBLIC void httpPrepareHeaders(HttpStream *stream)
     }
     if (!stream->upgraded) {
         length = tx->length > 0 ? tx->length : 0;
-        if (rx->flags & HTTP_HEAD) {
-            stream->tx->flags |= HTTP_TX_NO_BODY;
+        //  RFC 9112 6.3: a HEAD, 204 or 304 response ends at its header section and must not carry a body
+        if ((rx->flags & HTTP_HEAD) || tx->status == HTTP_CODE_NO_CONTENT || tx->status == HTTP_CODE_NOT_MODIFIED) {
+            tx->flags |= HTTP_TX_NO_BODY;
             httpDiscardData(stream, HTTP_QUEUE_TX);
             if (tx->chunkSize <= 0 && emitContentLength(tx)) {
                 httpAddHeader(stream, "Content-Length", "%lld", length);
@@ -30086,7 +31837,11 @@ PUBLIC void httpPrepareHeaders(HttpStream *stream)
             httpSetHeaderString(stream, "Transfer-Encoding", "chunked");
 
         } else if (httpServerStream(stream)) {
-            if (emitContentLength(tx)) {
+            if (tx->length < 0 && stream->net->protocol < 2 && !(tx->flags & HTTP_TX_NO_BODY)) {
+                //  Unknown length and not chunked (HTTP/1.0 or LimitChunk 0): only closing delimits the body
+                stream->keepAliveCount = 0;
+
+            } else if (emitContentLength(tx)) {
                 if (length > 0 || (length == 0 && stream->net->protocol < 2)) {
                     httpAddHeader(stream, "Content-Length", "%lld", length);
                 }
@@ -30161,10 +31916,39 @@ PUBLIC void httpPrepareHeaders(HttpStream *stream)
                 httpSetHeaderString(stream, item->key, value);
             }
         }
+        addPrivateCacheHeaders(stream);
     }
     if (stream->net->protocol >= 2) {
-        httpRemoveHeader(stream, "Connection");
-        httpRemoveHeader(stream, "Keep-Alive");
+        removeConnectionFields(stream);
+    }
+}
+
+
+/*
+    RFC 9113 8.2.2: an HTTP/2 message must not carry connection-specific fields, nor fields named in Connection, and
+    TE only as "trailers". A gateway or a route Header directive may have supplied them.
+ */
+static void removeConnectionFields(HttpStream *stream)
+{
+    MprHash *headers;
+    cchar   *value;
+    char    *names, *name, *tok;
+    int     i;
+    static cchar *fields[] = { "Connection", "Keep-Alive", "Proxy-Connection", "Transfer-Encoding", "Upgrade", NULL };
+
+    headers = stream->tx->headers;
+    if ((value = mprLookupKey(headers, "Connection")) != 0) {
+        names = sclone(value);
+        for (name = stok(names, ", \t", &tok); name; name = stok(NULL, ", \t", &tok)) {
+            httpRemoveHeader(stream, name);
+        }
+    }
+    for (i = 0; fields[i]; i++) {
+        httpRemoveHeader(stream, fields[i]);
+    }
+    value = mprLookupKey(headers, "TE");
+    if (value && !scaselessmatch(strim(value, " \t", MPR_TRIM_BOTH), "trailers")) {
+        httpRemoveHeader(stream, "TE");
     }
 }
 
@@ -30211,12 +31995,103 @@ static bool sameNameAsciiFold(cchar *a, cchar *b, ssize len)
 }
 
 
-static bool hasStoredName(cchar *dir, cchar *name, ssize len)
+#if LINUX
+/*
+    Test if the existing entry at path was found by a byte for byte name comparison, so the spelling used is the stored
+    name. Only byte-exact file systems qualify, apart from an ext4 or f2fs case-folding directory, detected by swapping
+    one ASCII letter of the name. Needs no read permission on the directory. A name without an ASCII letter cannot be
+    probed.
+ */
+static bool isByteExactName(cchar *path)
+{
+    struct statfs info;
+    struct stat   entry, alias;
+    char          *probe, *cp;
+
+    if (statfs(path, &info) < 0 || stat(path, &entry) < 0) {
+        return 0;
+    }
+    switch ((uint) info.f_type) {
+    case 0xEF53:            // ext2, ext3, ext4
+    case 0xF2F52010:        // f2fs
+    case 0x58465342:        // xfs
+    case 0x9123683E:        // btrfs
+    case 0x01021994:        // tmpfs
+    case 0x858458F6:        // ramfs
+    case 0x794C7630:        // overlayfs
+        break;
+    default:
+        return 0;
+    }
+    probe = sclone(path);
+    for (cp = &probe[slen(probe) - slen(mprGetPathBase(path))]; *cp && !isalpha((uchar) *cp); cp++) {
+    }
+    if (*cp == '\0') {
+        return 0;
+    }
+    *cp = isupper((uchar) *cp) ? (char) tolower((uchar) *cp) : (char) toupper((uchar) *cp);
+    return stat(probe, &alias) < 0 || alias.st_ino != entry.st_ino || alias.st_dev != entry.st_dev;
+}
+#endif
+
+
+/*
+    Return the name an existing directory entry is stored under, as opposed to the spelling used to look it up, or
+    null if the file system cannot say. Only that one entry is read: no directory is listed.
+ */
+static cchar *getStoredName(cchar *path)
+{
+#if MACOSX
+    struct attrlist list;
+    attrreference_t ref;
+    char            buf[1024];
+    uint32_t        length;
+
+    memset(&list, 0, sizeof(list));
+    list.bitmapcount = ATTR_BIT_MAP_COUNT;
+    list.commonattr = ATTR_CMN_NAME;
+    if (getattrlist(path, &list, buf, sizeof(buf), FSOPT_NOFOLLOW) < 0) {
+        return 0;
+    }
+    memcpy(&length, buf, sizeof(length));
+    memcpy(&ref, &buf[sizeof(length)], sizeof(ref));
+    if (length > sizeof(buf) || ref.attr_length < 1 || ref.attr_dataoffset < 0 ||
+        sizeof(length) + (size_t) ref.attr_dataoffset + ref.attr_length > length) {
+        return 0;
+    }
+    return snclone(&buf[sizeof(length) + ref.attr_dataoffset], ref.attr_length - 1);
+#elif ME_WIN_LIKE
+    WIN32_FIND_DATA data;
+    HANDLE          handle;
+
+    if ((handle = FindFirstFile(wide(path), &data)) == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    FindClose(handle);
+    return awtom(data.cFileName, 0);
+#elif LINUX
+    return isByteExactName(path) ? mprGetPathBase(path) : 0;
+#else
+    return 0;
+#endif
+}
+
+
+/*
+    Test that the existing entry at path is stored under the len byte name, allowing ASCII case only. Where the file
+    system cannot report the stored name of one entry (a Linux case-folding directory) fall back to listing the parent
+    directory.
+ */
+static bool hasStoredName(cchar *dir, cchar *path, cchar *name, ssize len)
 {
     MprDirEntry *dp;
     MprList     *files;
+    cchar       *stored;
     int         next;
 
+    if ((stored = getStoredName(path)) != 0) {
+        return slen(stored) == len && sameNameAsciiFold(stored, name, len);
+    }
     if ((files = mprGetPathFiles(dir, MPR_PATH_INC_HIDDEN | MPR_PATH_RELATIVE)) == 0) {
         return 0;
     }
@@ -30230,19 +32105,17 @@ static bool hasStoredName(cchar *dir, cchar *name, ssize len)
 
 
 /*
-    Require existing non-ASCII filename components to match stored names, allowing ASCII case only. This prevents
-    filesystem normalization or case aliases bypassing route authorization.
+    Require existing non-ASCII filename components below the documents directory to match stored names, allowing ASCII
+    case only. This prevents filesystem normalization or case aliases bypassing route authorization. It is not gated
+    on the case probe, as a volume may fold normalization without folding case.
  */
-static bool isStoredSpelling(HttpRoute *route, cchar *filename)
+static bool isStoredSpelling(cchar *documents, cchar *filename)
 {
     MprPath info;
     cchar   *cp, *end, *start;
     char    *dir, *path;
 
-    if (!route->caseInsensitive && !ME_HTTP_CASE_INSENSITIVE_FS) {
-        return 1;
-    }
-    for (cp = filename + slen(route->documents); *cp; cp = end) {
+    for (cp = filename + slen(documents); *cp; cp = end) {
         while (isPathSep(*cp)) {
             cp++;
         }
@@ -30252,10 +32125,158 @@ static bool isStoredSpelling(HttpRoute *route, cchar *filename)
         if (start == end || !hasNonAscii(start, end)) {
             continue;
         }
+        path = snclone(filename, end - filename);
+        if (mprGetPathInfo(path, &info) < 0) {
+            //  A missing component cannot alias a stored name
+            return 1;
+        }
         dir = snclone(filename, start - filename - 1);
-        if (!hasStoredName(dir, start, end - start)) {
-            path = snclone(filename, end - filename);
-            return mprGetPathInfo(path, &info) < 0;
+        if (!hasStoredName(dir, path, start, end - start)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
+/*
+    The documents-relative path named by the leading literal text of a route pattern, trimmed to whole components.
+    Return null if the pattern has no such literal, as for a regular expression.
+ */
+static cchar *patternLiteralPath(HttpPattern *pat)
+{
+    HttpPatternPart *part;
+    MprBuf          *buf;
+    cchar           *text, *slash;
+    bool            whole;
+    int             next;
+
+    switch (pat->kind) {
+    case HTTP_PAT_LITERAL:
+        text = pat->literal;
+        whole = (pat->flags & HTTP_PAT_END) != 0;
+        break;
+    case HTTP_PAT_PREFIX:
+        text = pat->literal;
+        whole = (pat->flags & HTTP_PAT_SEGMENT_END) != 0;
+        break;
+    case HTTP_PAT_SEGMENTS:
+        buf = mprCreateBuf(0, 0);
+        for (ITERATE_ITEMS(pat->parts, part, next)) {
+            if (part->token) {
+                break;
+            }
+            mprPutBlockToBuf(buf, part->literal, part->literalLen);
+        }
+        mprAddNullToBuf(buf);
+        text = mprBufToString(buf);
+        whole = 0;
+        break;
+    default:
+        return 0;
+    }
+    if (!text || *text != '/') {
+        return 0;
+    }
+    if (!whole) {
+        //  The last component may be only the start of a name
+        slash = strrchr(text, '/');
+        text = snclone(text, slash - text + 1);
+    }
+    return text;
+}
+
+
+/*
+    The documents-relative literal path of a route if it is non-ASCII, otherwise null
+ */
+static cchar *nonAsciiRouteLiteral(HttpRoute *route)
+{
+    HttpPattern *pat;
+    cchar       *text;
+
+    if ((pat = route->patternCompiled) == 0 || !(pat->flags & HTTP_PAT_ANCHORED) ||
+        (text = patternLiteralPath(pat)) == 0 || !hasNonAscii(text, &text[slen(text)])) {
+        return 0;
+    }
+    return text;
+}
+
+
+PUBLIC bool httpCheckRouteDocumentSpelling(HttpRoute *route)
+{
+    cchar *text;
+
+    route->flags &= ~HTTP_ROUTE_RECHECK_SPELLING;
+    if ((text = nonAsciiRouteLiteral(route)) == 0) {
+        return 1;
+    }
+    //  A document may be deployed after startup under another spelling
+    route->flags |= HTTP_ROUTE_RECHECK_SPELLING;
+    if (isStoredSpelling(route->documents, sjoin(route->documents, text, NULL))) {
+        return 1;
+    }
+    httpParseError(route, "Route \"%s\" names a document with a spelling that differs from the stored name. "
+                   "Spell the route exactly as the file is stored, otherwise another spelling of the file bypasses "
+                   "the route", route->pattern);
+    return 0;
+}
+
+
+/*
+    Test if the filename is, or is below, the entry at path. Where entries cannot be told apart (no inode) assume so.
+ */
+static bool isWithinEntry(cchar *documents, cchar *filename, cchar *path)
+{
+    MprPath info, entry;
+    cchar   *cp;
+
+    if (mprGetPathInfo(path, &entry) < 0) {
+        return 0;
+    }
+    if (entry.inode == 0) {
+        return 1;
+    }
+    for (cp = filename + slen(documents); ; cp++) {
+        if (*cp == '\0' || isPathSep(*cp)) {
+            if (cp > filename + slen(documents) && mprGetPathInfo(snclone(filename, cp - filename), &info) == 0 &&
+                info.inode == entry.inode) {
+                return 1;
+            }
+            if (*cp == '\0') {
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+
+/*
+    Re-test the non-ASCII literal routes over the same documents against the file system as it is now: a document
+    deployed after startup under another spelling could be served by a less protected route. Runs only for a request
+    naming a non-ASCII component, and refuses only a request that reaches the entry such a route names.
+ */
+static bool routesSpellingStillMatch(HttpStream *stream, cchar *filename)
+{
+    HttpRoute *route, *other;
+    cchar     *documents, *path;
+    int       next;
+
+    route = stream->rx->route;
+    documents = route->documents;
+    if (!stream->host || !hasNonAscii(&filename[slen(documents)], &filename[slen(filename)])) {
+        return 1;
+    }
+    for (ITERATE_ITEMS(stream->host->routes, other, next)) {
+        if (!(other->flags & HTTP_ROUTE_RECHECK_SPELLING) || !smatch(other->documents, documents)) {
+            continue;
+        }
+        path = sjoin(documents, nonAsciiRouteLiteral(other), NULL);
+        if (!isStoredSpelling(documents, path) && isWithinEntry(documents, filename, path)) {
+            httpLogStream(stream, "tx.http.document", "error",
+                          "msg:Route is not spelled as the stored document, route:%s", other->pattern);
+            return 0;
         }
     }
     return 1;
@@ -30294,7 +32315,9 @@ static bool checkDocuments(HttpStream *stream, cchar *filename)
     //  Compare as the document root's own file system does, as probed for the route
     sensitive = !route->caseInsensitive;
 
-    if (!mprIsAbsPathContainedCase(filename, route->documents, sensitive)) {
+    //  The prefix test is lexical, so also test the name with any "." and ".." segments resolved
+    if (!mprIsAbsPathContainedCase(filename, route->documents, sensitive) ||
+        !mprIsAbsPathContainedCase(mprGetAbsPath(filename), route->documents, sensitive)) {
         httpError(stream, HTTP_CODE_BAD_REQUEST, "Filename outside published documents");
         return 0;
     }
@@ -30307,7 +32330,7 @@ static bool checkDocuments(HttpStream *stream, cchar *filename)
         httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot find document");
         return 0;
     }
-    if (!isStoredSpelling(route, filename)) {
+    if (!isStoredSpelling(route->documents, filename) || !routesSpellingStillMatch(stream, filename)) {
         httpLogStream(stream, "tx.http.document", "error",
                       "msg:Document name is not the stored spelling, filename:%s", filename);
         httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot serve document");
@@ -30374,9 +32397,6 @@ PUBLIC bool httpSetFilename(HttpStream *stream, cchar *filename, int flags)
         tx->ext = httpGetPathExt(filename);
     }
     mprGetPathInfo(filename, info);
-    if (info->valid) {
-        tx->etag = httpGetFileEtag(info);
-    }
     tx->filename = sclone(filename);
 
     if (tx->flags & HTTP_TX_PIPELINE) {
@@ -30617,6 +32637,8 @@ typedef struct Upload {
     char *boundary;                     /* Boundary signature */
     ssize boundaryLen;                  /* Length of boundary */
     int parts;                          /* Parts seen in this request */
+    int fields;                         /* Text fields seen in this request */
+    MprOff formSize;                    /* Text field bytes held in memory for this request */
     int contentState;                   /* Input states */
     bool formStarted;                   /* Started serializing urlencoded form data */
     bool complete;                      /* Upload fully received and files handed to the handler */
@@ -30625,6 +32647,7 @@ typedef struct Upload {
     char *contentType;                  /* Content type for next item */
     char *tmpPath;                      /* Current temp filename for upload data */
     char *name;                         /* Form field name keyword value */
+    bool disposition;                   /* Current part has a Content-Disposition header */
 } Upload;
 
 /********************************** Forwards **********************************/
@@ -30691,6 +32714,7 @@ static Upload *allocUpload(HttpQueue *q)
 
     uploadDir = getUploadDir(stream);
     mprSetJson(httpGetParams(stream), "UPLOAD_DIR", uploadDir, 0);
+    rx->uploadFormLength = 0;
 
     if ((boundary = getBoundaryParam(rx->mimeType, &count)) != 0 && count == 1 && validBoundary(boundary)) {
         up->boundary = sjoin("--", boundary, NULL);
@@ -30837,11 +32861,9 @@ static void incomingUpload(HttpQueue *q, HttpPacket *packet)
     }
     if (stream->error) {
         /*
-            Discard packet. The request has been refused and its remaining body is of no interest.
-
-            This discard is why every httpError() in this file must carry HTTP_CLOSE. Without that flag,
-            errorv() defers the response until the input has been consumed, and the input is never
-            consumed because everything arriving after the error lands here, including the end packet.
+            Discard packet. The request has been refused and its remaining body is of no interest. Every httpError() in
+            this file must carry HTTP_CLOSE: without it errorv() defers the response until the input is consumed, which
+            never happens as it all lands here.
          */
         return;
     }
@@ -30857,7 +32879,6 @@ static void incomingUploadService(HttpQueue *q)
 {
     HttpStream *stream;
     HttpPacket *packet;
-    HttpRx     *rx;
     MprBuf     *content;
     Upload     *up;
     char       *line;
@@ -30868,7 +32889,6 @@ static void incomingUploadService(HttpQueue *q)
         return;
     }
     stream = q->stream;
-    rx = stream->rx;
     done = 0;
 
     for (packet = q->first; packet && !done; packet = q->first) {
@@ -30905,8 +32925,7 @@ static void incomingUploadService(HttpQueue *q)
                 if (rc < 0) {
                     done++;
                 }
-                if (httpGetPacketLength(packet) < up->boundaryLen) {
-                    /*  Incomplete boundary - return to get more data */
+                if (httpGetPacketLength(packet) < up->boundaryLen + 2) {
                     done++;
                 }
                 break;
@@ -30932,14 +32951,14 @@ static void incomingUploadService(HttpQueue *q)
          */
         if (httpGetPacketLength(packet) == 0) {
             httpGetPacket(q);
-        } else if (packet != rx->headerPacket) {
+        } else {
             mprCompactBuf(content);
         }
     }
 
     /*
-        Only the upstream end packet finishes the body. A multipart boundary can precede the terminating
-        chunk; completing early would make the handler see a truncated request.
+        Only the upstream end packet finishes the body. A multipart boundary can precede the terminating chunk;
+        completing early would truncate the request.
      */
     if (packet && !(packet->flags & HTTP_PACKET_END) && q->last && (q->last->flags & HTTP_PACKET_END)) {
         httpDiscardQueueData(q, 1);
@@ -30986,6 +33005,8 @@ static int processUploadBoundary(HttpQueue *q, char *line)
 {
     HttpStream *stream;
     Upload     *up;
+    char       *rest;
+    bool       closing;
 
     stream = q->stream;
     up = q->queueData;
@@ -30993,7 +33014,23 @@ static int processUploadBoundary(HttpQueue *q, char *line)
     /*
         Expecting a preamble or multipart boundary string
      */
-    if (strncmp(up->boundary, line, up->boundaryLen) != 0) {
+    /*
+        RFC 2046 5.1.1: a delimiter line is "--" boundary, optionally "--" for the closing delimiter, then only
+        transport padding (spaces and tabs) to the end of the line. Anything else makes the line ordinary content.
+     */
+    rest = 0;
+    closing = 0;
+    if (strncmp(up->boundary, line, up->boundaryLen) == 0) {
+        rest = &line[up->boundaryLen];
+        if (rest[0] == '-' && rest[1] == '-') {
+            closing = 1;
+            rest += 2;
+        }
+        if (rest[strspn(rest, " \t")] != '\0') {
+            rest = 0;
+        }
+    }
+    if (rest == 0) {
         if (up->inBody) {
             httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload state. Incomplete boundary");
             return MPR_ERR_BAD_STATE;
@@ -31001,7 +33038,7 @@ static int processUploadBoundary(HttpQueue *q, char *line)
         //  Just eat the line as it may be preamble. If preamble was \r\n, it will be empty string by here.
         return 0;
     }
-    if (line[up->boundaryLen] && strcmp(&line[up->boundaryLen], "--") == 0) {
+    if (closing) {
         up->contentState = HTTP_UPLOAD_CONTENT_END;
     } else {
         // Bound part count separately from body size.
@@ -31011,6 +33048,7 @@ static int processUploadBoundary(HttpQueue *q, char *line)
             return MPR_ERR_WONT_FIT;
         }
         up->name = up->clientFilename = up->contentType = 0;
+        up->disposition = 0;
         up->contentState = HTTP_UPLOAD_CONTENT_HEADER;
     }
     up->inBody = 1;
@@ -31028,6 +33066,7 @@ static int processUploadHeader(HttpQueue *q, char *line)
     HttpStream *stream;
     Upload     *up;
     char       *key, *headerTok, *rest, *nextPair, *value;
+    bool       seenName, seenFilename;
 
     stream = q->stream;
     up = q->queueData;
@@ -31056,6 +33095,16 @@ static int processUploadHeader(HttpQueue *q, char *line)
             File data
             ---boundary
          */
+        /*
+            A part has one Content-Disposition and it names each parameter once, so two parsers cannot disagree about
+            which part is a file and what it is called.
+         */
+        if (up->disposition) {
+            httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload part. Repeated Content-Disposition");
+            return MPR_ERR_BAD_STATE;
+        }
+        up->disposition = 1;
+        seenName = seenFilename = 0;
         key = rest;
         up->name = up->clientFilename = 0;
 
@@ -31069,9 +33118,23 @@ static int processUploadHeader(HttpQueue *q, char *line)
                 /* Nothing to do */
 
             } else if (scaselesscmp(key, "name") == 0) {
+                if (seenName) {
+                    httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload part. Repeated name");
+                    return MPR_ERR_BAD_STATE;
+                }
+                seenName = 1;
+                if (!httpIsValidParamName(value)) {
+                    httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload field name");
+                    return MPR_ERR_BAD_STATE;
+                }
                 up->name = sclone(value);
 
             } else if (scaselesscmp(key, "filename") == 0) {
+                if (seenFilename) {
+                    httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload part. Repeated filename");
+                    return MPR_ERR_BAD_STATE;
+                }
+                seenFilename = 1;
                 if (up->name == 0) {
                     httpError(stream, HTTP_CLOSE | HTTP_CODE_BAD_REQUEST, "Bad upload state. Missing name field");
                     return MPR_ERR_BAD_STATE;
@@ -31264,21 +33327,20 @@ static int processUploadData(HttpQueue *q)
     }
 
     size = mprGetBufLength(content);
-    if (size < up->boundaryLen) {
-        /*  Incomplete boundary. Return and get more data */
+    if (size < up->boundaryLen + 2) {
         return 0;
     }
     /*
-        Expect a boundary at the end of the data
+        Expect a delimiter at the end of the data: a line break, the boundary and the byte that follows it
      */
     bp = getBoundary(mprGetBufStart(content), size, up->boundary, up->boundaryLen);
     if (bp == 0) {
         if (up->tmpPath) {
             /*
-                No signature found yet. Retain the CRLF (2) before the boundary and a split boundary (up to
-                boundaryLen - 1) for the next read.
+                No delimiter yet. Retain the CRLF (2) before the boundary and a split boundary (up to boundaryLen)
+                for the next read: the delimiter is decided only once the byte after the boundary has arrived.
              */
-            dataLen = size - (up->boundaryLen + 1);
+            dataLen = size - (up->boundaryLen + 2);
             if (dataLen > 0) {
                 if (writeToFile(q, mprGetBufStart(content), dataLen) < 0) {
                     return MPR_ERR_CANT_WRITE;
@@ -31298,55 +33360,57 @@ static int processUploadData(HttpQueue *q)
     }
 
     /*
-        Have a complete data part
+        Have a complete data part. The line break before the boundary belongs to the delimiter: consume it with the
+        data so the delimiter line is next, and exclude it from the part data.
      */
     data = mprGetBufStart(content);
-    dataLen = (bp) ? (bp - data) : mprGetBufLength(content);
-
-    if (dataLen > 0) {
-        mprAdjustBufStart(content, dataLen);
-        /*
-            This is the CRLF before the boundary
-         */
-        if (dataLen >= 2 && data[dataLen - 2] == '\r' && data[dataLen - 1] == '\n') {
-            dataLen -= 2;
+    dataLen = bp - data;
+    mprAdjustBufStart(content, dataLen);
+    dataLen--;
+    if (dataLen > 0 && data[dataLen - 1] == '\r') {
+        dataLen--;
+    }
+    if (up->tmpPath) {
+        if (writeToFile(q, data, dataLen) < 0) {
+            return MPR_ERR_CANT_WRITE;
         }
-        if (up->tmpPath) {
-            /*
-                Write the last bit of file data and add to the list of files and define environment variables
-             */
-            if (writeToFile(q, data, dataLen) < 0) {
-                return MPR_ERR_CANT_WRITE;
-            }
-            defineFileFields(q, up);
+        defineFileFields(q, up);
 
-        } else {
-            /*
-                Normal string form data variables. Copy data to post content and then decode and set as parameter.
-             */
-            data[dataLen] = '\0';
-            if (up->name && *up->name && !httpIsReservedParam(up->name)) {
-                params = httpGetParams(stream);
-                if (httpFormParamLimitExceeded(stream, params, up->name)) {
-                    return MPR_ERR_WONT_FIT;
-                }
-                if (packet == 0) {
-                    packet = httpCreatePacket(ME_BUFSIZE);
-                }
-                mprWriteJson(params, up->name, data, MPR_JSON_STRING);
-
-                /*
-                    Need to add back www-form-urlencoding separators so CGI/PHP can see normal POST body
-                 */
-                if (up->formStarted) {
-                    mprPutCharToBuf(packet->content, '&');
-                }
-                up->formStarted = 1;
-                encodedName = mprUriEncode(up->name, MPR_ENCODE_URI_COMPONENT);
-                encodedData = mprUriEncode(data, MPR_ENCODE_URI_COMPONENT);
-                stream->rx->mimeType = sclone("application/x-www-form-urlencoded");
-                mprPutToBuf(packet->content, "%s=%s", encodedName, encodedData);
+    } else {
+        data[dataLen] = '\0';
+        if (up->name && *up->name && !httpIsReservedParam(up->name)) {
+            params = httpGetParams(stream);
+            if (stream->limits->rxFormCount != MAXINT && ++up->fields > stream->limits->rxFormCount) {
+                httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
+                               "Too many request parameters. Limit %d", stream->limits->rxFormCount);
+                return MPR_ERR_WONT_FIT;
             }
+            //  Text fields are held in memory as params and as the re-encoded body: bound them together
+            up->formSize += slen(up->name) + dataLen;
+            if (stream->limits->rxFormSize != HTTP_UNLIMITED && up->formSize >= stream->limits->rxFormSize) {
+                httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
+                               "Upload form fields too large. Limit %lld", stream->limits->rxFormSize);
+                return MPR_ERR_WONT_FIT;
+            }
+            if (httpFormParamLimitExceeded(stream, params, up->name)) {
+                return MPR_ERR_WONT_FIT;
+            }
+            if (packet == 0) {
+                packet = httpCreatePacket(ME_BUFSIZE);
+            }
+            mprWriteJson(params, up->name, data, MPR_JSON_STRING);
+
+            /*
+                Need to add back www-form-urlencoding separators so CGI/PHP can see normal POST body
+             */
+            if (up->formStarted) {
+                mprPutCharToBuf(packet->content, '&');
+            }
+            up->formStarted = 1;
+            encodedName = mprUriEncode(up->name, MPR_ENCODE_URI_COMPONENT);
+            encodedData = mprUriEncode(data, MPR_ENCODE_URI_COMPONENT);
+            stream->rx->mimeType = sclone("application/x-www-form-urlencoded");
+            mprPutToBuf(packet->content, "%s=%s", encodedName, encodedData);
         }
     }
     if (up->tmpPath) {
@@ -31358,6 +33422,7 @@ static int processUploadData(HttpQueue *q)
         up->tmpPath = 0;
     }
     if (packet) {
+        stream->rx->uploadFormLength += httpGetPacketLength(packet);
         httpPutPacketToNext(q, packet);
     }
     up->contentState = HTTP_UPLOAD_BOUNDARY;
@@ -31376,7 +33441,9 @@ static bool uploadHoldTooLarge(HttpQueue *q, ssize size, MprOff limit)
 
 
 /*
-    Find the boundary signature in memory. Returns pointer to the first match.
+    Find the delimiter in memory. A delimiter is the boundary at the start of a line, followed by the closing "--",
+    transport padding or the line break (RFC 2046 5.1.1). Returns a pointer to the boundary, or NULL when there is
+    none, which includes a candidate whose following byte has not arrived yet.
  */
 static char *getBoundary(char *buf, ssize bufLen, char *boundary, ssize boundaryLen)
 {
@@ -31394,11 +33461,12 @@ static char *getBoundary(char *buf, ssize bufLen, char *boundary, ssize boundary
         if ((cp = memchr(cp, first, endp - cp)) == 0) {
             return 0;
         }
-        /* Potential boundary */
-        if ((endp - cp) < boundaryLen) {
+        /* Potential boundary: need the boundary and the byte after it */
+        if ((endp - cp) < boundaryLen + 1) {
             return 0;
         }
-        if (memcmp(cp, boundary, boundaryLen) == 0) {
+        if (cp > buf && cp[-1] == '\n' && memcmp(cp, boundary, boundaryLen) == 0 &&
+            cp[boundaryLen] && strchr("-\r\n \t", cp[boundaryLen]) != 0) {
             return cp;
         }
     }
@@ -31442,6 +33510,23 @@ static void cleanuploadedFiles(HttpStream *stream, bool complete)
 
 
 /*
+    Move a staged file to its final name without replacing an existing entry. link() fails if the target exists. The
+    Windows rename() also refuses an existing target.
+ */
+static int renameExclusive(cchar *from, cchar *to)
+{
+#if ME_WIN_LIKE
+    return rename(from, to);
+#else
+    if (link(from, to) != 0) {
+        return -1;
+    }
+    return unlink(from);
+#endif
+}
+
+
+/*
     Rename staged files; on failure, closeUpload removes all staged files.
  */
 static int renameUploadedFiles(HttpStream *stream)
@@ -31466,7 +33551,7 @@ static int renameUploadedFiles(HttpStream *stream)
                 continue;
             }
             path = mprJoinPath(uploadDir, basename);
-            if (rename(file->filename, path) != 0) {
+            if (renameExclusive(file->filename, path) != 0) {
                 httpError(stream, HTTP_CLOSE | HTTP_CODE_INTERNAL_SERVER_ERROR, "Cannot rename upload");
                 return MPR_ERR_CANT_WRITE;
             }
@@ -31600,16 +33685,16 @@ PUBLIC HttpUri *httpCreateUri(cchar *uri, int flags)
     badPort = 0;
 
     /*
-        [scheme://][hostname[:port]][/path[.ext]][#ref][?query]
-        First trim query and then reference from the end
+        [scheme://][hostname[:port]][/path[.ext]][?query][#ref]
+        RFC 3986 3.5: the fragment starts at the first '#' and may contain '?'. Trim it before the query.
      */
-    if ((next = schr(tok, '?')) != 0) {
-        *next++ = '\0';
-        up->query = sclone(next);
-    }
     if ((next = schr(tok, '#')) != 0) {
         *next++ = '\0';
         up->reference = sclone(next);
+    }
+    if ((next = schr(tok, '?')) != 0) {
+        *next++ = '\0';
+        up->query = sclone(next);
     }
 
     /*
@@ -31743,7 +33828,7 @@ PUBLIC HttpUri *httpCreateUriFromParts(cchar *scheme, cchar *host, int port, cch
                                        cchar *query, int flags)
 {
     HttpUri *up;
-    char    *cp, *tok;
+    cchar   *cp, *tok;
 
     if ((up = mprAllocObj(HttpUri, manageUri)) == 0) {
         return 0;
@@ -31978,10 +34063,10 @@ PUBLIC char *httpFormatUri(cchar *scheme, cchar *host, int port, cchar *path, cc
         queryDelim = query = "";
     }
     if (*portDelim) {
-        uri = sjoin(scheme, hostDelim, host, portDelim, portStr, pathDelim, path, referenceDelim, reference,
-                    queryDelim, query, NULL);
+        uri = sjoin(scheme, hostDelim, host, portDelim, portStr, pathDelim, path, queryDelim, query,
+                    referenceDelim, reference, NULL);
     } else {
-        uri = sjoin(scheme, hostDelim, host, pathDelim, path, referenceDelim, reference, queryDelim, query, NULL);
+        uri = sjoin(scheme, hostDelim, host, pathDelim, path, queryDelim, query, referenceDelim, reference, NULL);
     }
     return uri;
 }
@@ -32517,6 +34602,28 @@ static bool validDecodedPath(cchar *path)
 }
 
 
+/*
+    Reject the macOS "..namedfork" pseudo directory. "file/..namedfork/rsrc" opens the resource fork of "file" under a
+    name that no route or deny rule for "file" matches.
+ */
+static bool validForkPath(cchar *path)
+{
+    cchar *cp, *end;
+
+    for (cp = path; *cp; cp = end) {
+        while (*cp == '/') {
+            cp++;
+        }
+        for (end = cp; *end && *end != '/'; end++) {
+        }
+        if (end - cp == 11 && sncaselesscmp(cp, "..namedfork", 11) == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
 PUBLIC char *httpValidateUriPath(cchar *uri)
 {
     char *up;
@@ -32532,7 +34639,7 @@ PUBLIC char *httpValidateUriPath(cchar *uri)
     if ((up = httpNormalizeUriPath(up)) == 0) {
         return 0;
     }
-    if (*up != '/' || strchr(up, '\\') || !validDecodedPath(up)) {
+    if (*up != '/' || strchr(up, '\\') || !validDecodedPath(up) || !validForkPath(up)) {
         return 0;
     }
 #if ME_WIN_LIKE
@@ -32772,12 +34879,7 @@ PUBLIC HttpRole *httpAddRole(HttpAuth *auth, cchar *name, cchar *abilities)
     char     *ability, *tok;
 
     GRADUATE_HASH(auth, roles);
-    /*
-        GRADUATE_HASH clones the table, not the objects in it, so an inherited name still resolves to the
-        ancestor's role. Updating that in place would rewrite the role for the ancestor route and every
-        sibling that inherited it, so take a route-local copy. A name this route has already defined for
-        itself is not the ancestor's object, so a repeated definition within one route updates in place.
-     */
+    // GRADUATE_HASH clones the table, not its objects: copy an inherited role rather than update the ancestor's
     inherited = auth->parent ? mprLookupKey(auth->parent->roles, name) : 0;
     if ((role = mprLookupKey(auth->roles, name)) == 0 || role == inherited) {
         if ((role = mprAllocObj(HttpRole, manageRole)) == 0) {
@@ -32806,7 +34908,7 @@ PUBLIC void httpComputeRoleAbilities(HttpAuth *auth, MprHash *abilities, cchar *
     MprKey   *ap;
     HttpRole *rp;
 
-    if ((rp = mprLookupKey(auth->roles, role)) != 0) {
+    if ((rp = mprLookupKey(auth->roles, role)) != 0 && mprGetHashLength(rp->abilities) > 0) {
         /* Interpret as a role */
         for (ITERATE_KEYS(rp->abilities, ap)) {
             if (!mprLookupKey(abilities, ap->key)) {
@@ -32814,7 +34916,7 @@ PUBLIC void httpComputeRoleAbilities(HttpAuth *auth, MprHash *abilities, cchar *
             }
         }
     } else {
-        /* Not found as a role: Interpret role as an ability */
+        /* An ability, or a role with no abilities which can only be matched by its own name */
         mprAddKey(abilities, role, MPR->oneString);
     }
 }
@@ -32858,14 +34960,14 @@ PUBLIC char *httpRolesToAbilities(HttpAuth *auth, cchar *roles, cchar *separator
 
     buf = mprCreateBuf(0, 0);
     for (role = stok(sclone(roles), " \t,", &tok); role; role = stok(NULL, " \t,", &tok)) {
-        if ((rp = mprLookupKey(auth->roles, role)) != 0) {
+        if ((rp = mprLookupKey(auth->roles, role)) != 0 && mprGetHashLength(rp->abilities) > 0) {
             /* Interpret as a role */
             for (ITERATE_KEYS(rp->abilities, ap)) {
                 mprPutStringToBuf(buf, ap->key);
                 mprPutStringToBuf(buf, separator);
             }
         } else {
-            /* Not found as a role: Interpret role as an ability */
+            /* An ability, or a role with no abilities which can only be matched by its own name */
             mprPutStringToBuf(buf, role);
             mprPutStringToBuf(buf, separator);
         }
@@ -32938,12 +35040,7 @@ PUBLIC HttpUser *httpAddUser(HttpAuth *auth, cchar *name, cchar *password, cchar
     HttpUser *user, *inherited;
 
     GRADUATE_HASH(auth, userCache);
-    /*
-        As for httpAddRole: an inherited name still resolves to the ancestor's user object and updating it
-        in place would change that user's password and role assignment for every route that inherited it.
-        Copy first. Seed the copy from the inherited user so an update that omits roles keeps the
-        assignment it inherited.
-     */
+    // As for httpAddRole: copy an inherited user, seeded from it so an update without roles keeps its roles
     inherited = auth->parent ? mprLookupKey(auth->parent->userCache, name) : 0;
     if ((user = mprLookupKey(auth->userCache, name)) == 0 || user == inherited) {
         if ((user = mprAllocObj(HttpUser, manageUser)) == 0) {
@@ -33047,6 +35144,10 @@ static cchar *envBlackList[] = {
     "PERL5OPT",
     "PERLIO_DEBUG",
     "PERLLIB",
+    "PHPRC",
+    "PHP_ADMIN_VALUE",
+    "PHP_INI_SCAN_DIR",
+    "PHP_VALUE",
     "PS4",
     "PYTHONHOME",
     "PYTHONINSPECT",
@@ -33083,12 +35184,8 @@ static cchar *reservedUploadPrefixes[] = {
 /*
     Test if a CGI environment variable name is unsafe to pass to a child process.
 
-    The name is normalised the way a CGI variable name is built, upper cased with '-' folded to '_',
-    so callers may pass a raw header name, a prefixed name, or an already-converted one. Prefix
-    families (LD_, DYLD_, ...) are matched by prefix.
-
-    This tests names only. A hostile variable value, such as an exported shell function definition per
-    Shellshock, is handled by the route's CgiEscape directive.
+    The name is normalized as a CGI variable name is built: upper cased with '-' folded to '_'. Prefix families
+    (LD_, DYLD_, ...) are matched by prefix. This tests names only. Values are handled by CgiEscape.
  */
 PUBLIC bool httpIsCgiVarBlocked(cchar *name)
 {
@@ -33135,6 +35232,29 @@ PUBLIC bool httpIsCgiHeaderBlocked(cchar *name)
 
 
 /*
+    A request parameter reaches the child as prefix + name. That name must not spell a variable the server defines:
+    a server variable in rx->svars, an HTTP_ header variable, REDIRECT_STATUS or a denied name.
+ */
+PUBLIC bool httpIsCgiParamBlocked(HttpStream *stream, cchar *name)
+{
+    char normal[ME_MAX_PATH];
+    int  i;
+
+    if (name == 0 || *name == '\0') {
+        return 1;
+    }
+    for (i = 0; i < (int) sizeof(normal) - 1 && name[i]; i++) {
+        normal[i] = (name[i] == '-') ? '_' : (char) toupper((uchar) name[i]);
+    }
+    normal[i] = '\0';
+    if (httpIsCgiVarBlocked(normal) || sstarts(normal, "HTTP_") || smatch(normal, "REDIRECT_STATUS")) {
+        return 1;
+    }
+    return stream->rx->svars && mprLookupKeyEntry(stream->rx->svars, normal) != 0;
+}
+
+
+/*
     Match prefixes case-insensitively with - folded to _. Return the remaining name, or NULL.
  */
 static cchar *skipReservedPrefix(cchar *name, cchar *prefix)
@@ -33148,6 +35268,22 @@ static cchar *skipReservedPrefix(cchar *name, cchar *prefix)
 }
 
 
+PUBLIC bool httpIsValidParamName(cchar *name)
+{
+    cchar *cp;
+
+    if (name == 0) {
+        return 1;
+    }
+    for (cp = name; *cp; cp++) {
+        if (*cp == '=' || (uchar) * cp < ' ' || *cp == 0x7f) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+
 PUBLIC bool httpIsReservedParam(cchar *name)
 {
     cchar *cp;
@@ -33155,6 +35291,9 @@ PUBLIC bool httpIsReservedParam(cchar *name)
 
     if (name == 0) {
         return 0;
+    }
+    if (!httpIsValidParamName(name)) {
+        return 1;
     }
     if ((cp = skipReservedPrefix(name, "UPLOAD_DIR")) != 0 && *cp == '\0') {
         return 1;
@@ -33177,25 +35316,15 @@ PUBLIC bool httpIsReservedParam(cchar *name)
 }
 
 
-static void removeReservedParams(MprJson *params)
-{
-    MprJson *child, *next;
-    int     count;
-
-    for (count = params->length, child = params->children; count > 0; count--, child = next) {
-        next = child->next;
-        if (httpIsReservedParam(child->name)) {
-            mprRemoveJsonChild(params, child);
-        }
-    }
-}
-
-
 /*
     Use declared Content-Length, or the decoded size after receiving an undeclared-length body (RFC 3875 4.1.2).
+    The upload filter replaces a multipart body with a urlencoded form, so report the size of that form once complete.
  */
 static cchar *getCGIContentLength(HttpRx *rx)
 {
+    if (rx->uploadFormLength >= 0) {
+        return rx->eof ? sfmt("%lld", (int64) rx->uploadFormLength) : 0;
+    }
     if (rx->contentLength) {
         return rx->contentLength;
     }
@@ -33321,10 +35450,13 @@ PUBLIC bool httpFormParamLimitExceeded(HttpStream *stream, MprJson *params, ccha
 
     rx = stream->rx;
     limit = stream->limits->rxFormCount;
-    if (limit == MAXINT || (name && mprReadJsonObj(params, name) != 0)) {
+    if (name && mprReadJsonObj(params, name) != 0) {
         return 0;
     }
-    if ((name && rx->paramCount >= limit) || (!name && params->length > limit)) {
+    /*
+        Count even when this route sets no limit: the request may be routed later to a route that does
+     */
+    if (limit != MAXINT && ((name && rx->paramCount >= limit) || (!name && params->length > limit))) {
         httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
                        "Too many request parameters. Limit %d", limit);
         return 1;
@@ -33339,44 +35471,94 @@ PUBLIC bool httpFormParamLimitExceeded(HttpStream *stream, MprJson *params, ccha
 
 
 /*
-    Require an object root so each parameter has a name.
+    JSON parameter parse state. Every value counts toward LimitRequestFormCount as it is parsed, bounding memory.
  */
-static int mergeJsonParams(cchar *text, MprJson *params)
-{
-    MprJson *root;
+typedef struct JsonParams {
+    int  budget;                        /* Values the document may still add */
+    int  count;                         /* Values parsed */
+    bool tooMany;
+} JsonParams;
 
-    if ((root = mprParseJson(text)) == 0 || !(root->type & MPR_JSON_OBJ) || mprParseJsonInto(text, params) == 0) {
+
+static int setJsonParam(MprJsonParser *parser, MprJson *obj, cchar *name, MprJson *child)
+{
+    JsonParams *jp;
+
+    jp = parser->data;
+    if (++jp->count > jp->budget) {
+        jp->tooMany = 1;
+        mprSetJsonError(parser, "Too many request parameters");
+        return MPR_ERR_WONT_FIT;
+    }
+    return mprJsonSetValue(parser, obj, name, child);
+}
+
+
+/*
+    Parse a JSON document into the request parameters in one pass. The root must be an object. Reserved names are
+    dropped and the last value wins. Returns MPR_ERR_WONT_FIT once a 413 limit error has been raised, or
+    MPR_ERR_BAD_FORMAT for a document that is not an object.
+ */
+static int mergeJsonParams(HttpStream *stream, cchar *text)
+{
+    HttpRx          *rx;
+    MprJsonCallback callback;
+    JsonParams      jp;
+    MprJson         *params, *root, *child, *next;
+    int             i, limit;
+
+    rx = stream->rx;
+    limit = stream->limits->rxFormCount;
+    memset(&callback, 0, sizeof(callback));
+    callback.setValue = setJsonParam;
+    memset(&jp, 0, sizeof(jp));
+    jp.budget = (limit == MAXINT) ? MAXINT : max(limit - rx->paramCount, 0);
+
+    root = mprParseJsonEx(text, &callback, &jp, 0, 0);
+    if (jp.tooMany) {
+        httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
+                       "Too many request parameters. Limit %d", limit);
+        return MPR_ERR_WONT_FIT;
+    }
+    if (root == 0 || !(root->type & MPR_JSON_OBJ)) {
         return MPR_ERR_BAD_FORMAT;
     }
+    params = httpGetParams(stream);
+    for (i = 0, child = root->children; child && i < root->length; child = next, i++) {
+        next = child->next;
+        if (!httpIsReservedParam(child->name)) {
+            mprJsonSetValue(0, params, child->name, child);
+        }
+    }
+    rx->paramCount += jp.count;
     return 0;
 }
 
 
 static int addParamsFromBuf(HttpStream *stream, cchar *buf, ssize len)
 {
-    MprJson *params, *prior;
+    MprJson *params;
     char    *decoded, *keyword, *value, *tok;
     bool    json;
+    int     limit, pairs, rc;
 
     assert(stream);
     params = httpGetParams(stream);
 
+    /*
+        Refuse a body with a NUL: pairs after it would be invisible here but not to a backend parsing by length.
+     */
+    if (memchr(buf, '\0', len) != 0) {
+        return MPR_ERR_BAD_FORMAT;
+    }
     /*
         Recognize JSON tunnelling only by the leading parameter name.
      */
     json = sncmp(buf, "_encoded_json_=", 15) == 0 && len >= 15;
     if (json) {
         value = mprUriDecode(snclone(&buf[15], len - 15));
-        /*
-            A rejected document must be an error rather than a silently empty parameter table, otherwise a
-            request the parser refused is indistinguishable from one that carried no parameters.
-         */
-        if (mergeJsonParams(value, params) < 0) {
-            return MPR_ERR_BAD_FORMAT;
-        }
-        removeReservedParams(params);
-        if (httpFormParamLimitExceeded(stream, params, 0)) {
-            return MPR_ERR_WONT_FIT;
+        if ((rc = mergeJsonParams(stream, value)) < 0) {
+            return rc;
         }
         return 0;
     }
@@ -33385,9 +35567,17 @@ static int addParamsFromBuf(HttpStream *stream, cchar *buf, ssize len)
     decoded[len] = '\0';
     memcpy(decoded, buf, len);
 
+    limit = stream->limits->rxFormCount;
+    pairs = 0;
     keyword = stok(decoded, "&", &tok);
 
     while (keyword != 0) {
+        //  Every pair counts, including repeated, empty and reserved names that add no parameter
+        if (limit != MAXINT && ++pairs > limit) {
+            httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_REQUEST_TOO_LARGE,
+                           "Too many request parameters. Limit %d", limit);
+            return MPR_ERR_WONT_FIT;
+        }
         if ((value = strchr(keyword, '=')) != 0) {
             *value++ = '\0';
             value = mprUriDecode(value);
@@ -33396,11 +35586,8 @@ static int addParamsFromBuf(HttpStream *stream, cchar *buf, ssize len)
         }
         keyword = mprUriDecode(keyword);
         if (*keyword && !httpIsReservedParam(keyword)) {
-            /*
-                Last value wins; body parameters replace query parameters.
-             */
-            prior = mprReadJsonObj(params, keyword);
-            if (!prior && httpFormParamLimitExceeded(stream, params, keyword)) {
+            // Last value wins; body parameters replace query parameters
+            if (httpFormParamLimitExceeded(stream, params, keyword)) {
                 return MPR_ERR_WONT_FIT;
             }
             mprWriteJson(params, keyword, value, MPR_JSON_STRING);
@@ -33446,12 +35633,8 @@ PUBLIC int httpAddBodyParams(HttpStream *stream)
             content = q->first->content;
             mprAddNullToBuf(content);
             if (rx->json) {
-                if (mergeJsonParams(httpGetBodyInput(stream), httpGetParams(stream)) < 0) {
-                    return MPR_ERR_BAD_FORMAT;
-                }
-                removeReservedParams(httpGetParams(stream));
-                if (httpFormParamLimitExceeded(stream, httpGetParams(stream), 0)) {
-                    return MPR_ERR_WONT_FIT;
+                if ((rc = mergeJsonParams(stream, httpGetBodyInput(stream))) < 0) {
+                    return rc;
                 }
             } else if ((rc = addParamsFromBuf(stream, mprGetBufStart(content), mprGetBufLength(content))) < 0) {
                 return rc;
@@ -33474,17 +35657,14 @@ PUBLIC int httpAddBodyParams(HttpStream *stream)
 PUBLIC int httpAddJsonParams(HttpStream *stream)
 {
     HttpRx *rx;
+    int    rc;
 
     rx = stream->rx;
     if (rx->eof && sstarts(rx->mimeType, "application/json") && !stream->error) {
         if (!(rx->flags & HTTP_ADDED_BODY_PARAMS)) {
             rx->flags |= HTTP_ADDED_BODY_PARAMS;
-            if (mergeJsonParams(httpGetBodyInput(stream), httpGetParams(stream)) < 0) {
-                return MPR_ERR_BAD_FORMAT;
-            }
-            removeReservedParams(httpGetParams(stream));
-            if (httpFormParamLimitExceeded(stream, httpGetParams(stream), 0)) {
-                return MPR_ERR_WONT_FIT;
+            if ((rc = mergeJsonParams(stream, httpGetBodyInput(stream))) < 0) {
+                return rc;
             }
         }
     }
@@ -33544,44 +35724,38 @@ static int sortParam(cvoid *j1, cvoid *j2, void *ctx)
 
 /*
     Return the request parameters as a string.
-    This will return the exact same string regardless of the order of form parameters.
+    This will return the exact same string regardless of the order of form parameters. Names and values are
+    URI component encoded so that distinct parameter sets can never produce the same string.
  */
 PUBLIC cchar *httpGetParamsString(HttpStream *stream)
 {
     HttpRx  *rx;
     MprJson *jp, *params;
     MprList *list;
-    char    *buf, *cp;
-    ssize   len;
+    MprBuf  *buf;
     int     ji, next;
 
     assert(stream);
     rx = stream->rx;
 
-    if (rx->paramString == 0) {
-        if ((params = stream->rx->params) != 0) {
-            if ((list = mprCreateList(params->length, 0)) != 0) {
-                len = 0;
-                for (ITERATE_JSON(params, jp, ji)) {
-                    if ((jp->type & MPR_JSON_VALUE) && jp->name) {
-                        mprAddItem(list, jp);
-                        len += slen(jp->name) + slen(jp->value) + 2;
-                    }
-                }
-                if ((buf = mprAlloc(len + 1)) != 0) {
-                    mprSortList(list, sortParam, 0);
-                    cp = buf;
-                    for (next = 0; (jp = mprGetNextItem(list, &next)) != 0; ) {
-                        strcpy(cp, jp->name); cp += slen(jp->name);
-                        *cp++ = '=';
-                        strcpy(cp, jp->value); cp += slen(jp->value);
-                        *cp++ = '&';
-                    }
-                    cp[-1] = '\0';
-                    rx->paramString = buf;
-                }
+    if (rx->paramString == 0 && (params = rx->params) != 0) {
+        list = mprCreateList(params->length, 0);
+        for (ITERATE_JSON(params, jp, ji)) {
+            if ((jp->type & MPR_JSON_VALUE) && jp->name) {
+                mprAddItem(list, jp);
             }
         }
+        mprSortList(list, sortParam, 0);
+        buf = mprCreateBuf(0, 0);
+        for (next = 0; (jp = mprGetNextItem(list, &next)) != 0; ) {
+            if (next > 1) {
+                mprPutCharToBuf(buf, '&');
+            }
+            mprPutStringToBuf(buf, mprUriEncode(jp->name, MPR_ENCODE_URI_COMPONENT));
+            mprPutCharToBuf(buf, '=');
+            mprPutStringToBuf(buf, mprUriEncode(jp->value ? jp->value : "", MPR_ENCODE_URI_COMPONENT));
+        }
+        rx->paramString = mprBufToString(buf);
     }
     return rx->paramString;
 }
@@ -33649,6 +35823,9 @@ PUBLIC bool httpMatchParam(HttpStream *stream, cchar *var, cchar *value)
 #define WS_EXT_DATA 1
 #define WS_MSG      2
 #define WS_CLOSED   3
+
+//  Unsent output packets beyond which a PING is not answered
+#define WS_MAX_PENDING_CONTROL  64
 
 static char *codetxt[16] = {
     "cont", "text", "binary", "reserved", "reserved", "reserved", "reserved", "reserved",
@@ -33729,6 +35906,7 @@ static const uchar utfTable[] = {
 static void closeWebSock(HttpQueue *q);
 static bool flushWsPipe(HttpQueue *q, int flags);
 static void incomingWebSockData(HttpQueue *q, HttpPacket *packet);
+static bool wsControlBacklogFull(HttpStream *stream);
 static void manageWebSocket(HttpWebSocket *ws, int flags);
 static int matchWebSock(HttpStream *stream, HttpRoute *route, int dir);
 static int openWebSock(HttpQueue *q);
@@ -33739,7 +35917,6 @@ static void readyWebSock(HttpQueue *q);
 static ssize receivedMessageLength(HttpWebSocket *ws, int opcode);
 static int validUTF8(HttpStream *stream, cchar *str, ssize len);
 static bool validateText(HttpStream *stream, HttpPacket *packet);
-static bool webSockOriginPermitted(HttpStream *stream, HttpRoute *route);
 static void webSockPing(HttpStream *stream);
 static void webSockTimeout(HttpStream *stream);
 
@@ -33777,8 +35954,9 @@ PUBLIC int httpOpenWebSockFilter()
 
 /*
     Permit absent or same-origin Origin by default; route origins or * extend that set.
+    Every server path that upgrades a request to a WebSocket, including the proxy handler, must call this.
  */
-static bool webSockOriginPermitted(HttpStream *stream, HttpRoute *route)
+PUBLIC bool httpWebSocketOriginPermitted(HttpStream *stream, HttpRoute *route)
 {
     char  *item, *key, *list, *next;
     cchar *origin;
@@ -33797,7 +35975,6 @@ static bool webSockOriginPermitted(HttpStream *stream, HttpRoute *route)
                 return 1;
             }
         }
-        return 0;
     }
     if (!key || !stream->rx->hostHeader) {
         return 0;
@@ -33870,7 +36047,7 @@ static int matchWebSock(HttpStream *stream, HttpRoute *route, int dir)
     protocols = httpGetHeader(stream, "sec-websocket-protocol");
 
     if (dir & HTTP_STAGE_RX) {
-        if (!webSockOriginPermitted(stream, route)) {
+        if (!httpWebSocketOriginPermitted(stream, route)) {
             httpError(stream, HTTP_CLOSE | HTTP_CODE_FORBIDDEN, "WebSocket origin not permitted");
             return HTTP_ROUTE_OMIT_FILTER;
         }
@@ -34025,18 +36202,10 @@ static void readyWebSock(HttpQueue *q)
 
 
 /*
-    Bytes of the current message received so far, for a frame arriving with the given opcode.
-
-    Derived from the two existing halves rather than counted in a field of its own:
-
-        ws->messageLength                    bytes already delivered to the handler
-        httpGetPacketLength(currentMessage)  bytes buffered for this message and not yet delivered
-
-    Exactly one of them is moving at any time, so their sum is the total either way.
-
-    A non-continuation opcode begins a new message and starts from zero. That case cannot be read off
-    the two fields: ws->messageLength is reset in processWebSocketFrame when the first frame of a
-    message completes, which is after this is consulted.
+    Bytes of the current message received so far, for a frame arriving with the given opcode. The sum of
+    ws->messageLength (delivered to the handler) and httpGetPacketLength(currentMessage) (buffered, not yet delivered),
+    only one of which moves at a time. A non-continuation opcode begins a new message and starts from zero:
+    ws->messageLength is reset after this is consulted.
  */
 static ssize receivedMessageLength(HttpWebSocket *ws, int opcode)
 {
@@ -34177,13 +36346,9 @@ static void incomingWebSockData(HttpQueue *q, HttpPacket *packet)
                 break;
             }
             /*
-                LimitWebSocketsMessage bounds the message, not the frame. The check above bounds one
-                frame, so without this a client could split an unbounded message into continuation
-                frames each under the limit. This is the only cap on how much a single WebSocket message
-                may allocate: a WebSocket session is not a request body, so LimitRequestBody cannot apply.
-
-                Enforced here rather than where the data arrives so the frame is refused from its
-                declared length, before a byte of it is buffered.
+                LimitWebSocketsMessage bounds the message, not the frame, so a client cannot split an unbounded message
+                into frames under the frame limit. A WebSocket session is not a request body, so LimitRequestBody cannot
+                apply. Enforced from the declared frame length, before any of it is buffered.
              */
             if (opcode < WS_MSG_CONTROL) {
                 messageLength = receivedMessageLength(ws, opcode);
@@ -34445,10 +36610,14 @@ static int processWebSocketFrame(HttpQueue *q, HttpPacket *packet)
         break;
 
     case WS_MSG_PING:
-        /* Respond with the same content as specified in the ping message */
-        len = mprGetBufLength(content);
-        len = min(len, WS_MAX_CONTROL);
-        httpSendBlock(stream, WS_MSG_PONG, mprGetBufStart(content), mprGetBufLength(content), HTTP_BUFFER);
+        /*
+            Respond with the same content as specified in the ping message. RFC 6455 5.5.3 permits answering only the
+            most recent ping, so skip the pong while the peer is not draining the output.
+         */
+        if (!wsControlBacklogFull(stream)) {
+            len = min(mprGetBufLength(content), WS_MAX_CONTROL);
+            httpSendBlock(stream, WS_MSG_PONG, mprGetBufStart(content), len, HTTP_BUFFER);
+        }
         break;
 
     case WS_MSG_PONG:
@@ -34589,6 +36758,35 @@ PUBLIC ssize httpSendBlock(HttpStream *stream, int type, cchar *buf, ssize len, 
 }
 
 
+/*
+    Test if the unsent output already holds WS_MAX_PENDING_CONTROL packets. Queue byte counts cannot bound this: an
+    empty pong adds almost nothing to a count but a whole packet to the heap.
+ */
+static bool wsControlBacklogFull(HttpStream *stream)
+{
+    HttpQueue  *q, *queues[2];
+    HttpPacket *packet;
+    int        count, i;
+
+    //  The stream pipeline, then the network queues (net output and socket)
+    queues[0] = stream->writeq;
+    queues[1] = stream->net->outputq;
+    count = 0;
+    for (i = 0; i < 2; i++) {
+        q = queues[i];
+        do {
+            for (packet = q->first; packet; packet = packet->next) {
+                if (++count >= WS_MAX_PENDING_CONTROL) {
+                    return 1;
+                }
+            }
+            q = q->nextQ;
+        } while (q != queues[i]);
+    }
+    return 0;
+}
+
+
 static bool flushWsPipe(HttpQueue *q, int flags)
 {
     if (!q->service) {
@@ -34700,8 +36898,7 @@ static void outgoingWebSockService(HttpQueue *q)
             }
             if (httpClientStream(stream)) {
                 /*
-                    RFC 6455 requires the masking key be unpredictable. Fail rather than mask with
-                    whatever the stack held, which is both guessable and undefined.
+                    RFC 6455 requires an unpredictable masking key. Fail rather than mask with whatever the stack held
                  */
                 if (mprGetRandomBytes(dataMask, sizeof(dataMask), 0) < 0) {
                     httpError(stream, HTTP_CODE_INTERNAL_SERVER_ERROR,
@@ -34931,8 +37128,7 @@ PUBLIC int httpUpgradeWebSocket(HttpStream *stream)
     assert(httpClientStream(stream));
 
     /*
-        The handshake key must be unpredictable so the peer's response cannot be precomputed. Fail the
-        upgrade rather than send whatever the stack held.
+        The handshake key must be unpredictable. Fail the upgrade rather than send whatever the stack held.
      */
     if (mprGetRandomBytes(num, sizeof(num), 0) < 0) {
         mprLog("error webSock", 0, "Cannot get random bytes for the WebSocket handshake key");

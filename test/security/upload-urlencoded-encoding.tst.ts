@@ -32,28 +32,34 @@ function part(name: string, value: string): string {
     ].join('\r\n')
 }
 
+function post(body: string): string {
+    return [
+        'POST ' + path + ' HTTP/1.1',
+        'Host: ' + HOST,
+        'Connection: close',
+        'Content-Type: multipart/form-data; boundary=' + boundary,
+        'Content-Length: ' + body.length,
+        '',
+        body,
+    ].join('\r\n')
+}
+
 const body = [
     part('user', 'guest&role=admin'),
-    part('a=1&admin', 'x'),
+    part('a&admin', 'x'),
     part('round', '100%+ ok'),
     '--' + boundary + '--',
     '',
 ].join('\r\n')
 
-const request = [
-    'POST ' + path + ' HTTP/1.1',
-    'Host: ' + HOST,
-    'Connection: close',
-    'Content-Type: multipart/form-data; boundary=' + boundary,
-    'Content-Length: ' + body.length,
-    '',
-    body,
-].join('\r\n')
-
-const reply = await send(request, '</HTML>', true)
+const reply = await send(post(body), '</HTML>', true)
 check(reply.decoded, '200 OK')
 check(reply.decoded, 'PVAR user=guest&role=admin')
-check(reply.decoded, 'PVAR a=1&admin=x')
+check(reply.decoded, 'PVAR a&admin=x')
 check(reply.decoded, 'PVAR round=100%+ ok')
 reject(reply.decoded, 'PVAR role=admin')
 reject(reply.decoded, 'PVAR admin=x')
+
+//  A field name containing "=" could forge a variable in the replay, so the upload is refused
+const forged = await send(post([part('a=1&admin', 'x'), '--' + boundary + '--', ''].join('\r\n')), '</html>', true)
+check(forged.decoded, '400 Bad Request')

@@ -2,8 +2,7 @@
     httpoxy.tst.ts - FastCGI params must not be settable from request headers (APPWEB-SA-2026-0002)
 
     FastCGI params become environment variables in the application, so the httpoxy vector that
-    applies to CGI applies here too. FastCGI preserves the header's original spelling (HTTP_Proxy,
-    not HTTP_PROXY), so the filter must match without regard to case or '-' versus '_'.
+    applies to CGI applies here too. The variable name is upper case with '_' for '-' (HTTP_PROXY), as for CGI.
  */
 
 import {ttrue, tget} from '@embedthis/testme'
@@ -20,7 +19,7 @@ const response = await fetch(HTTP + '/fast-bin/fastProgram', {
 ttrue(response.status == 200)
 const body = await response.text()
 
-//  Matched despite the mixed-case name FastCGI passes through unaltered
+//  Matched whatever the spelling of the header name
 ttrue(!/HTTP_Proxy/i.test(body))
 ttrue(!/HTTP_Authorization/i.test(body))
 

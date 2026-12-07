@@ -38,14 +38,26 @@ fi
 #   implies -ign_eof, so it waits for that close rather than for the end of its own input, and a
 #   kept-alive connection would stall the probe until a timeout.
 #
-out=$(printf 'GET /index.html HTTP/1.0\r\nHost: localhost\r\n\r\n' |
-      openssl s_client "${args[@]}" 2>&1)
+#   Under TLS 1.3 the server verifies the client certificate after the client has finished the
+#   handshake, so the request can reach a server that has already refused the client and closed. The
+#   reset that draws can discard the server's alert, leaving a refusal with no reason. Only that
+#   outcome is retried: a served request or a stated reason is final.
+#
+for attempt in 1 2 3; do
+    out=$(printf 'GET /index.html HTTP/1.0\r\nHost: localhost\r\n\r\n' |
+          openssl s_client "${args[@]}" 2>&1)
 
-if echo "$out" | grep -q 'HTTP/1.0 200'; then
-    echo "ACCEPT"
-elif echo "$out" | grep -qiE 'connection refused|connect:errno'; then
-    echo "ABSENT"
-else
-    echo "REJECT[$(echo "$out" | grep -oE 'alert [a-z ]+' | head -1 | sed 's/alert //' | tr -d '\n')]"
-fi
+    if echo "$out" | grep -q 'HTTP/1.0 200'; then
+        echo "ACCEPT"
+        exit 0
+    elif echo "$out" | grep -qiE 'connection refused|connect:errno'; then
+        echo "ABSENT"
+        exit 0
+    fi
+    reason=$(echo "$out" | grep -oE 'alert [a-z ]+' | head -1 | sed 's/alert //' | tr -d '\n')
+    if [ -n "$reason" ]; then
+        break
+    fi
+done
+echo "REJECT[$reason]"
 exit 0

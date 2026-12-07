@@ -15,7 +15,7 @@ MANIFEST=src/vendor.sha256
 PAKS="certs:certs http:src/http makerom:src/makerom mpr:src/mpr osdep:src/osdep watchdog:src/watchdog"
 
 #   Vendored files outside those directories: the API reference "make import" copies from each pak
-VENDORED="doc/api/http.html doc/api/mpr.html doc/api/osdep.html"
+VENDORED="doc/api/http.html doc/api/mpr.html doc/api/osdep.html doc/man/http.1 doc/man/http.txt doc/man/http.html doc/man/watchdog.1 doc/man/watchdog.txt doc/man/watchdog.html"
 
 if command -v shasum >/dev/null 2>&1; then
     SHA="shasum -a 256"

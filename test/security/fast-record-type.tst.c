@@ -40,10 +40,10 @@ static void probe(int version, int type, bool rejected)
     stream->rx->route = httpCreateRoute(0);
     stream->rx->uri = sclone("/record-test");
     stream->state = HTTP_STATE_RUNNING;
-    app = mprAllocStruct(FastApp);
-    app->fast = mprAllocStruct(Fast);
-    app->trace = stream->trace;
-    req = allocFastRequest(app, stream, 0);
+    app = allocFastApp(mprAllocStruct(Fast), stream);
+    req = allocFastRequest(app->fast, stream);
+    req->app = app;
+    attachFastRequest(req, 0);
     header[0] = (uchar) version;
     header[1] = (uchar) type;
     if (version == FAST_VERSION && (type == FAST_PARAMS || type == FAST_STDOUT)) {

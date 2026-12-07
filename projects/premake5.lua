@@ -214,6 +214,7 @@ local elfBuildOptions = {
     "-fstack-clash-protection",
     "-Wformat", "-Wformat-security", "-Wformat-nonliteral",
     "-Wduplicated-branches", "-Wduplicated-cond",
+    "-Wpointer-arith",
     "-Wsign-compare",
     --  A format-string or undeclared-call warning fails the build; see test/guard/werror.tst.sh
     "-Werror=format-security",
@@ -351,6 +352,11 @@ workspace "appweb"
             linkoptions { "-g" }
         filter {}
         --
+        --  Apple ld needs -x to strip local symbols while preserving exports.
+        filter { "platforms:macosx", "configurations:release" }
+            linkoptions { "-Wl,-x" }
+        filter {}
+        --
         --  No explicit "-s" for release. symbols "Off" already strips where the linker supports it, so
         --  passing it again emitted "-s -s" on Linux, and Apple's linker answers it with
         --  "ld: warning: -s is obsolete" once per link: six warnings in a build reported as clean.
@@ -392,6 +398,7 @@ workspace "appweb"
                 "-fstack-protector-strong",
                 "--param=ssp-buffer-size=4",
                 "-Wformat", "-Wformat-security", "-Wformat-nonliteral",
+                "-Wpointer-arith",
                 "-Werror=format-security",
                 "-Werror=implicit-function-declaration",
                 "-Wnull-dereference",

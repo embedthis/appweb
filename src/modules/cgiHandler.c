@@ -24,7 +24,8 @@ typedef struct Cgi {
     MprOff declaredLength;              /**< Content-Length declared by the CGI, or negative if none */
     MprOff bodyBytes;                   /**< Body bytes forwarded from the CGI to the client */
     int seenHeader;                     /**< Parsed response header from CGI */
-    int deferStart;                     /**< Start the CGI once a body of undeclared length is received */
+    int deferStart;                     /**< Start the CGI once a held body is received */
+    int reserved;                       /**< Holds a LimitProcesses slot */
 } Cgi;
 
 /*********************************** Forwards *********************************/
@@ -40,6 +41,8 @@ static int copyParams(HttpStream *stream, cchar **envv, int index, MprJson *para
 static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, cchar *prefix);
 static void manageCgi(Cgi *cgi, int flags);
 static void readFromCgi(Cgi *cgi, int channel);
+static void releaseCgiProcess(HttpStream *stream);
+static bool reserveCgiProcess(HttpStream *stream);
 
 #if ME_DEBUG
 static void traceCGIData(MprCmd *cmd, char *src, ssize size);
@@ -48,6 +51,9 @@ static void traceCGIData(MprCmd *cmd, char *src, ssize size);
     #define traceData(cmd, src, size)
 #endif
 
+#if ME_UNIX_LIKE
+static bool isRunnable(MprCmd *cmd, cchar *program);
+#endif
 #if ME_WIN_LIKE || VXWORKS
 static void findExecutable(HttpStream *stream, char **program, char **script, char **bangScript, cchar *fileName);
 #endif
@@ -75,26 +81,15 @@ static int openCgi(HttpQueue *q)
 {
     HttpStream *stream;
     Cgi        *cgi;
-    int        nproc;
 
     stream = q->stream;
-    if ((nproc = (int) httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 1)) > stream->limits->processMax) {
-        httpMonitorEvent(q->stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
-        httpLogStream(stream, "cgi.limit.error", "error",
-                "msg=\"Too many concurrent processes\", activeProcesses=%d, maxProcesses=%d",
-                nproc - 1, stream->limits->processMax);
-        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Server overloaded");
-        return MPR_ERR_CANT_OPEN;
-    }
     if ((cgi = mprAllocObj(Cgi, manageCgi)) == 0) {
         /* Normal mem handler recovery */
-        httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
         return MPR_ERR_MEMORY;
     }
     httpTrimExtraPath(stream);
     httpMapFile(stream);
-    if (stream->tx->filename == 0) {
-        httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
+    if (stream->error || stream->tx->filename == 0) {
         return MPR_ERR_CANT_OPEN;
     }
     q->queueData = q->pair->queueData = cgi;
@@ -134,8 +129,44 @@ static void closeCgi(HttpQueue *q)
             mprDestroyCmd(cmd);
             cgi->cmd = 0;
         }
-        httpMonitorEvent(q->stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
+        if (cgi->reserved) {
+            cgi->reserved = 0;
+            releaseCgiProcess(q->stream);
+        }
     }
+}
+
+
+// Reserve a process against the server-wide LimitProcesses count
+static bool reserveCgiProcess(HttpStream *stream)
+{
+    Http *http;
+    int  nproc;
+
+    http = stream->http;
+    mprGlobalLock();
+    if ((nproc = http->activeProcesses + 1) <= stream->limits->processMax) {
+        http->activeProcesses = nproc;
+    }
+    mprGlobalUnlock();
+    if (nproc > stream->limits->processMax) {
+        httpLogStream(stream, "cgi.limit.error", "error",
+                "msg=\"Too many concurrent processes\", activeProcesses=%d, maxProcesses=%d",
+                nproc - 1, stream->limits->processMax);
+        httpError(stream, HTTP_CODE_SERVICE_UNAVAILABLE, "Server overloaded");
+        return 0;
+    }
+    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 1);
+    return 1;
+}
+
+
+static void releaseCgiProcess(HttpStream *stream)
+{
+    mprGlobalLock();
+    stream->http->activeProcesses--;
+    mprGlobalUnlock();
+    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -1);
 }
 
 
@@ -163,12 +194,17 @@ static void startCgi(HttpQueue *q)
     route = rx->route;
     tx = stream->tx;
 
-    /*
-        Receive undeclared-length bodies fully before starting CGI so CONTENT_LENGTH has the decoded size.
-     */
-    if (rx->length < 0 && !rx->eof) {
+    // Buffer unknown lengths to compute CONTENT_LENGTH, and small bodies so slow uploads do not hold a process slot
+    if (!rx->eof && (rx->length < 0 ||
+            (stream->limits->rxFormSize != HTTP_UNLIMITED && rx->length <= stream->limits->rxFormSize))) {
         cgi->deferStart = 1;
         return;
+    }
+    if (!cgi->reserved) {
+        if (!reserveCgiProcess(stream)) {
+            return;
+        }
+        cgi->reserved = 1;
     }
     /*
         The command uses the stream dispatcher. This serializes all I/O for both the stream and the CGI gateway.
@@ -190,9 +226,7 @@ static void startCgi(HttpQueue *q)
     fileName = argv[0];
     baseName = mprGetPathBase(fileName);
 
-    /*
-        Parse nph output as CGI under HTTP/2, which cannot forward raw HTTP/1 headers.
-     */
+    // Parse nph output as CGI under HTTP/2, which cannot forward raw HTTP/1 headers
     if ((strncmp(baseName, "nph-", 4) == 0 ||
         (strlen(baseName) > 4 && strcmp(&baseName[strlen(baseName) - 4], "-nph") == 0)) && stream->net->protocol < 2) {
         /* Pretend we've seen the header for Non-parsed Header CGI programs */
@@ -203,6 +237,9 @@ static void startCgi(HttpQueue *q)
         Build environment variables
      */
     httpCreateCGIParams(stream);
+    if (!maCheckCgiParamNames(stream, rx->params, route->envPrefix)) {
+        return;
+    }
     varCount = mprGetHashLength(rx->headers) + mprGetHashLength(rx->svars) + mprGetJsonLength(rx->params) +
         (int) (sizeof(inheritEnv) / sizeof(inheritEnv[0])) + 1;
     if ((envv = mprAlloc((varCount + 1) * sizeof(char*))) != 0) {
@@ -230,6 +267,13 @@ static void startCgi(HttpQueue *q)
         httpError(stream, HTTP_CODE_NOT_FOUND, "Route check failed for CGI: %s, URI %s", fileName, rx->uri);
         return;
     }
+#if ME_UNIX_LIKE
+    // Refuse here so the miss is traced with the request
+    if (!isRunnable(cmd, argv[0])) {
+        httpError(stream, HTTP_CODE_NOT_FOUND, "Cannot run CGI process: %s, URI %s", fileName, rx->uri);
+        return;
+    }
+#endif
     // A new process group lets shutdown stop the script and its children.
     if (mprStartCmd(cmd, argc, argv, envv,
                     MPR_CMD_IN | MPR_CMD_OUT | MPR_CMD_ERR | MPR_CMD_NEW_SESSION | MPR_CMD_EXACT_ENV) < 0) {
@@ -240,6 +284,21 @@ static void startCgi(HttpQueue *q)
     mprCreateLocalEvent(stream->dispatcher, "cgi-win", 10, waitForCgi, cgi, MPR_EVENT_CONTINUOUS);
 #endif
 }
+
+
+#if ME_UNIX_LIKE
+// Test if mprStartCmd would find the program: present, executable and not a directory
+static bool isRunnable(MprCmd *cmd, cchar *program)
+{
+    MprPath info;
+    cchar   *path;
+
+    if ((path = mprSearchPath(program, MPR_SEARCH_EXE, cmd->searchPath, NULL)) == 0) {
+        return 0;
+    }
+    return !(mprGetPathInfo(path, &info) == 0 && info.isDir);
+}
+#endif
 
 
 #if ME_WIN_LIKE
@@ -293,8 +352,18 @@ static void browserToCgiData(HttpQueue *q, HttpPacket *packet)
             httpFinalizeInput(stream);
         }
     }
+    // A deferred body is held in memory without flow control, so it is bounded. Larger bodies must declare a length
+    if (cgi->deferStart && stream->limits->rxFormSize != HTTP_UNLIMITED &&
+        cgi->writeq->count + httpGetPacketLength(packet) > stream->limits->rxFormSize) {
+        if (!stream->error) {
+            httpLimitError(stream, HTTP_CLOSE | HTTP_CODE_LENGTH_REQUIRED,
+                "Body of undeclared length exceeds %lld bytes. Send a Content-Length",
+                (int64) stream->limits->rxFormSize);
+        }
+        httpDiscardQueueData(cgi->writeq, 1);
+        return;
+    }
     httpPutForService(cgi->writeq, packet, HTTP_SCHEDULE_QUEUE);
-
     if (cgi->deferStart && (packet->flags & HTTP_PACKET_END) && !stream->error) {
         cgi->deferStart = 0;
         startCgi(q);
@@ -302,10 +371,8 @@ static void browserToCgiData(HttpQueue *q, HttpPacket *packet)
     }
 
     /*
-        Body packets are passed to this routine directly, so stream->readq->count never rises and the generic
-        room test upstream always finds space no matter how far behind the gateway is. Suspend the read queue
-        while the gateway is behind; browserToCgiService resumes it as the gateway drains, once the gateway
-        is running.
+        Body packets bypass the read queue, so the generic room test never throttles. Suspend the read queue while
+        the gateway is behind; browserToCgiService resumes it as the gateway drains.
      */
     if (cgi->cmd && cgi->writeq->count >= cgi->writeq->max) {
         httpSuspendQueue(q);
@@ -380,9 +447,7 @@ static void browserToCgiService(HttpQueue *q)
             mprDisableCmdEvents(cmd, MPR_CMD_STDIN);
         }
     }
-    /*
-        Resume reading the request body now the gateway has taken what browserToCgiData queued for it.
-     */
+    // Resume reading the request body now the gateway has taken what was queued
     if (q->count < q->max && httpIsQueueSuspended(stream->readq)) {
         httpResumeQueue(stream->readq, 0);
     }
@@ -528,9 +593,7 @@ static void readFromCgi(Cgi *cgi, int channel)
             mprCloseCmdFd(cmd, channel);
             if (channel == MPR_CMD_STDOUT) {
                 if (!cgi->seenHeader) {
-                    /*
-                        RFC 3875 requires a header field and blank line; incomplete output is a failed response.
-                     */
+                    // RFC 3875 requires a header field and blank line; incomplete output is a failed response
                     httpError(stream, HTTP_CODE_BAD_GATEWAY, "CGI program ended without a response header");
                     break;
                 }
@@ -544,9 +607,7 @@ static void readFromCgi(Cgi *cgi, int channel)
             mprAdjustBufEnd(packet->content, nbytes);
         }
         if (channel == MPR_CMD_STDERR) {
-            /*
-                Log stderr without exposing diagnostics to clients.
-             */
+            // Log stderr without exposing diagnostics to clients
             httpLogStream(stream, "cgi.error", "error", "msg:CGI stderr, uri:%s, details: %s",
                     stream->rx->uri, mprBufToString(packet->content));
             continue;
@@ -554,7 +615,8 @@ static void readFromCgi(Cgi *cgi, int channel)
         if (!cgi->seenHeader) {
             if (!maParseCgiResponse(stream, packet->content, "CGI", mprGetCmdFd(cgi->cmd, MPR_CMD_STDOUT) < 0,
                     &cgi->location, &cgi->declaredLength)) {
-                cgi->headers = packet;
+                // Keep a partial header block only while the response is open
+                cgi->headers = (stream->error || tx->finalizedOutput) ? 0 : packet;
                 return;
             }
             cgi->headers = 0;
@@ -575,10 +637,8 @@ static void readFromCgi(Cgi *cgi, int channel)
 
 
 /*
-    Reconcile the Content-Length the CGI declared against the body bytes it actually produced.
-    A mismatch mis-frames the response and lets CGI output be read as the head of the next one
-    (request smuggling), so close the connection rather than leave it poisonable.
-    Nothing to reconcile if the server has replaced the CGI response with an error document or redirect.
+    Reconcile the declared Content-Length against the body bytes produced. A mismatch mis-frames the response, so
+    close the connection. Nothing to reconcile if the server replaced the response with an error or redirect.
  */
 static void checkCgiLength(Cgi *cgi)
 {
@@ -620,20 +680,14 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
     argc = *argcp;
 
     if (tx->ext) {
-        /*
-            Action is keyed by MIME type, so the extension must be resolved to one first.
-            mprGetMimeProgram matches on the type and its first-character guard makes a mismatch
-            silent: an extension passed here never matches any entry and no interpreter is selected.
-         */
+        // Action is keyed by MIME type, so resolve the extension to one first
         mimeType = mprLookupMime(rx->route->mimeTypes, tx->ext);
         actionProgram = mprGetMimeProgram(rx->route->mimeTypes, mimeType);
         if (actionProgram != 0) {
             argc++;
         }
     }
-    /*
-        Count slots for the end-of-options marker and each + separated ISINDEX term.
-     */
+    // Count slots for the end-of-options marker and each + separated ISINDEX term
     query = (char*) rx->parsedUri->query;
     if (query && !schr(query, '=')) {
         argc += 2;
@@ -663,9 +717,7 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
         cp = stok(sclone(query), "+", &tok);
         while (cp) {
             arg = mprUriDecode(cp);
-            /*
-                Reject decoded = and leading - to prevent data or options from entering ISINDEX argv.
-             */
+            // Reject decoded = and leading - so data or options cannot enter ISINDEX argv
             if (schr(arg, '=')) {
                 httpError(stream, HTTP_CODE_BAD_REQUEST, "Bad ISINDEX query for CGI: %s", rx->uri);
                 return MPR_ERR_BAD_ARGS;
@@ -676,9 +728,7 @@ static int buildArgs(HttpStream *stream, int *argcp, cchar ***argvp)
                 return MPR_ERR_BAD_ARGS;
             }
             if (terms++ == 0) {
-                /*
-                    Add the POSIX end-of-options marker before the first search term.
-                 */
+                // Add the POSIX end-of-options marker before the first search term
                 argv[argind++] = sclone("--");
             }
             argv[argind++] = mprEscapeCmd(arg, 0);
@@ -744,19 +794,8 @@ static int copyInner(HttpStream *stream, cchar **envv, int index, cchar *key, cc
 {
     char *cp, *name;
 
-    name = prefix ? sjoin(prefix, key, NULL) : sclone(key);
-    for (cp = name; *cp; cp++) {
-        if (*cp == '-') {
-            *cp = '_';
-        } else {
-            *cp = toupper((uchar) * cp);
-        }
-    }
-    /*
-        Test the name the child would actually receive, after prefixing and conversion. Without this
-        a client-supplied request header sets the matching HTTP_ variable in the child, HTTP_PROXY
-        being the httpoxy case.
-     */
+    name = maMakeCgiVarName(prefix, key);
+    // Test the name the child would receive, after prefixing and conversion, so request headers cannot set it
     if (httpIsCgiVarBlocked(name)) {
         httpLogStream(stream, "cgi.env.filter", "detail",
                 "msg:Dropped unsafe CGI environment variable, var:%s", name);
@@ -777,18 +816,22 @@ static int copyInner(HttpStream *stream, cchar **envv, int index, cchar *key, cc
 static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, cchar *prefix)
 {
     MprKey *kp;
+    cchar  *value;
 
     for (ITERATE_KEYS(vars, kp)) {
-        if (!kp->data) {
+        if ((value = kp->data) == 0) {
             continue;
         }
-        /*
-            Exclude hop-by-hop headers and underscore names that alias hyphenated environment variables.
-         */
-        if (vars == stream->rx->headers && (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key))) {
-            continue;
+        if (vars == stream->rx->headers) {
+            // Exclude hop-by-hop headers and underscore names that alias hyphenated variables
+            if (httpIsHopByHopHeader(kp->key) || httpIsCgiHeaderBlocked(kp->key)) {
+                continue;
+            }
+            if (scaselessmatch(kp->key, "cookie") && (value = maGetGatewayCookies(stream, value)) == 0) {
+                continue;
+            }
         }
-        index += copyInner(stream, envv, index, kp->key, kp->data, prefix);
+        index += copyInner(stream, envv, index, kp->key, value, prefix);
     }
     envv[index] = 0;
     return index;
@@ -798,13 +841,22 @@ static int copyVars(HttpStream *stream, cchar **envv, int index, MprHash *vars, 
 static int copyParams(HttpStream *stream, cchar **envv, int index, MprJson *params, cchar *prefix)
 {
     MprJson *param;
+    cchar   *name;
     int     i;
 
     for (ITERATE_JSON(params, param, i)) {
         //  Workaround for large form fields that are also copied as post data
-        if (slen(param->value) <= ME_MAX_RX_FORM_FIELD) {
-            index += copyInner(stream, envv, index, param->name, param->value, prefix);
+        if (slen(param->value) > ME_MAX_RX_FORM_FIELD) {
+            continue;
         }
+        // A parameter may not take the name of a variable the server defines, whatever the prefix
+        name = maMakeCgiVarName(prefix, param->name);
+        if (httpIsCgiParamBlocked(stream, name)) {
+            httpLogStream(stream, "cgi.env.filter", "detail",
+                "msg:Dropped parameter naming a server variable, var:%s", name);
+            continue;
+        }
+        index += copyInner(stream, envv, index, param->name, param->value, prefix);
     }
     envv[index] = 0;
     return index;

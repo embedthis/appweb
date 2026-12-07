@@ -12,6 +12,7 @@ SRC     := src
 DIST    := dist
 BITS    := 2048
 DAYS    := 3650
+SAN     := subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1
 LOCAL   := $(strip $(wildcard ./.local.mk))
 
 .PHONY: all build ca-cert self-signed-cert test-cert ec-cert cert-request \
@@ -41,13 +42,14 @@ self-signed-cert:
 	mkdir -p $(DIST)
 	openssl genrsa -out $(DIST)/self.key $(BITS) 2>/dev/null
 	openssl req -new -x509 -days $(DAYS) -key $(DIST)/self.key -out $(DIST)/self.crt \
+		-addext "$(SAN)" \
 		< $(SRC)/self.ans
 
 test-cert: ca-cert
 	@echo "      [Run] Test Certificate: $(DIST)/test.crt"
 	mkdir -p $(DIST)
 	openssl genrsa -out $(DIST)/test.key $(BITS) 2>/dev/null
-	openssl req -new -key $(DIST)/test.key -out $(DIST)/test.csr < $(SRC)/test.ans
+	openssl req -new -key $(DIST)/test.key -out $(DIST)/test.csr -addext "$(SAN)" < $(SRC)/test.ans
 	openssl ca -batch -config $(SRC)/openssl.conf -notext \
 		-in $(DIST)/test.csr -out $(DIST)/test.crt -extensions server
 
@@ -56,7 +58,8 @@ ec-cert:
 	mkdir -p $(DIST)
 	openssl ecparam -genkey -name prime256v1 -out $(DIST)/ec.key 2>/dev/null
 	openssl req -new -key $(DIST)/ec.key -out $(DIST)/ec.csr < $(SRC)/ec.ans
-	openssl req -x509 -days $(DAYS) -key $(DIST)/ec.key -in $(DIST)/ec.csr -out $(DIST)/ec.crt
+	openssl req -x509 -days $(DAYS) -key $(DIST)/ec.key -in $(DIST)/ec.csr -out $(DIST)/ec.crt \
+		-addext "$(SAN)"
 
 cert-request:
 	@echo "      [Run] Certificate Request: $(DIST)/server.csr"
@@ -70,10 +73,7 @@ show-certs:
 	openssl x509 -in $(DIST)/self.crt -noout -text
 	openssl x509 -in $(DIST)/ec.crt -noout -text
 
-#
-#   Refresh the Mozilla root CA bundle. It is a production trust store for platforms without their own, so it is
-#   committed in src/ and verified against the checksum curl.se publishes beside it.
-#
+# Refresh the committed Mozilla CA bundle and verify curl.se's published checksum.
 roots:
 	@echo "      [Run] Download Mozilla root CA bundle"
 	curl -sSfL -o $(SRC)/roots.crt.new https://curl.se/ca/cacert.pem
@@ -81,6 +81,22 @@ roots:
 	test "$$(shasum -a 256 $(SRC)/roots.crt.new | cut -d' ' -f1)" = "$$(cut -d' ' -f1 $(SRC)/roots.crt.sha256)"
 	mv $(SRC)/roots.crt.new $(SRC)/roots.crt
 	rm -f $(SRC)/roots.crt.sha256
+
+package:
+	@echo "      [Run] Package dist/"
+	mkdir -p $(DIST)
+	rm -f $(DIST)/*.ans
+	cp $(SRC)/*.ans $(DIST)/
+	cp $(SRC)/openssl.conf $(SRC)/aws.crt $(SRC)/roots-min.crt $(SRC)/roots.crt $(DIST)/
+	cp CLAUDE.md README.md Makefile $(DIST)/
+
+publish: build package
+	cache
+
+cache: publish
+
+sync:
+	pak sync
 
 clean:
 	@echo "      [Run] clean"

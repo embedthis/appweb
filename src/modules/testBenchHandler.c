@@ -1,11 +1,8 @@
 /*
     testBenchHandler.c - Test handler for benchmark suite
 
-    Provides minimal action handlers for performance benchmarking and for the session tests, which
-    need a live server-issued session id obtained without authenticating.
-
-    Gated on ME_COM_TEST, the switch that means "build the test modules", the same one testHandler.c
-    uses. A production build turns these off with ME_COM_TEST=0.
+    Provides minimal action handlers for performance benchmarking and for obtaining a live server-issued session id
+    without authenticating. Gated on ME_COM_TEST, which a production build sets to 0.
 
     Copyright (c) All Rights Reserved. See copyright notice at the bottom of the file.
  */
@@ -71,16 +68,9 @@ static void testBenchUpload(HttpStream *stream)
 
 
 /*
-    Report what the upload filter staged, so an upload can be verified behind a handler that is not
-    a gateway.
-
-    Prints one line per staged file from rx->files, the filter's own record, then every request
-    parameter, which is where the filter's FILE_SIZE_<name> and FILE_CLIENT_FILENAME_<name> land.
-    A test can assert the two agree. The FILE_<n>_* spelling is not among them: httpCreateCGIParams
-    synthesises those for a gateway, so they appear on the CGI and FastCGI routes and not here.
-
-    ITERATE_ITEMS leaves index advanced past the item it yielded, so index is the 1-based file
-    number, the same convention var.c uses for FILE_<n>_*.
+    Report what the upload filter staged: one line per staged file from rx->files, then every request parameter,
+    where FILE_SIZE_<name> and FILE_CLIENT_FILENAME_<name> land. The FILE_<n>_* names are synthesized only for
+    gateways. ITERATE_ITEMS leaves index advanced past the item, so index is the 1-based file number.
  */
 static void uploadReportAction(HttpStream *stream)
 {
@@ -107,9 +97,7 @@ static void uploadReportAction(HttpStream *stream)
 }
 
 
-/*
-    Read the parameter name from a header so the test does not depend on parameter parsing.
- */
+// Read the parameter name from a header so the handler does not depend on parameter parsing.
 static void paramAction(HttpStream *stream)
 {
     cchar *name, *value;
@@ -124,15 +112,10 @@ static void paramAction(HttpStream *stream)
 
 
 /*
-    Write "size" bytes of a repeating printable pattern, for the response flow-control tests.
+    Write "size" bytes of a repeating printable pattern for response flow-control checks.
 
-    HTTP_BLOCK must not be relaxed to a buffering write. An action runs on a worker thread, so
-    blocking is legitimate, and only a blocking write stops when the write queue fills and resumes
-    when it drains. A buffered write queues the whole body regardless of backpressure, so a
-    slow-reader test built on it would pass against a server with flow control removed.
-
-    The size is clamped: unclamped it would be an unauthenticated memory-exhaustion endpoint in
-    every ME_COM_TEST build.
+    Use a blocking write: only it stops when the write queue fills and resumes when it drains, whereas a buffered
+    write queues the whole body regardless of backpressure. The size is clamped to bound memory use.
  */
 static void streamAction(HttpStream *stream)
 {
@@ -149,11 +132,7 @@ static void streamAction(HttpStream *stream)
     if (size > STREAM_MAX) {
         size = STREAM_MAX;
     }
-    /*
-        A 50-digit line plus a newline, so a test can check structure at the tail as well as the
-        total. A defect that drops a window mid-body leaves the total wrong; one that duplicates a
-        window leaves the structure wrong. Neither check alone catches both.
-     */
+    // A 50-digit line plus a newline, so both the total and the structure at the tail can be checked
     for (i = 0; i < STREAM_CHUNK; i++) {
         pattern[i] = (char) (((i + 1) % 51 == 0) ? '\n' : ('0' + (i % 10)));
     }
@@ -204,15 +183,11 @@ static void sessionTestAction(HttpStream *stream)
 /*
     Stream-notifier leak probe.
 
-    A handler that installs a stream notifier owns it for one request. On a keep-alive connection
-    the stream is reset and reused, so a notifier left installed runs for a request served by a
-    different handler, and reads that handler's queueData as its own private type. The proxy
-    handler installs one, so the pairing is reachable in an ordinary configuration.
+    A notifier is owned by one request. On keep-alive the stream is reused, so a notifier left installed would run
+    for a request served by a different handler.
 
-    /action/notifier-probe installs a notifier that counts every firing not belonging to its own
-    request; /action/notifier-leaks reports the count. Zero is the invariant. The route is unique to
-    the probe, so rx->uri identifies a firing exactly; a firing after the reset sees a fresh rx with
-    no uri, which is likewise not the probe's own.
+    /action/notifier-probe installs a notifier that counts every firing not belonging to its own request, as
+    identified by rx->uri. /action/notifier-leaks reports the count, which must be zero.
  */
 static volatile int notifierLeakCount;
 
@@ -319,9 +294,8 @@ PUBLIC int httpTestBenchInit(Http *http, MprModule *module)
     httpDefineAction("/action/sessionXsrfTest", sessionTestAction);
 
     /*
-        Scenario-test fixtures. actionHandler dispatches on an exact rx->pathInfo match, so each
-        needs its own entry; a prefix will not do. /wsecho reuses testBenchWs rather than adding a
-        second echo.
+        Scenario fixtures. actionHandler dispatches on an exact rx->pathInfo match, so each needs its own entry.
+        /wsecho reuses testBenchWs.
      */
     httpDefineAction("/action/stream", streamAction);
     httpDefineAction("/action/upload", uploadReportAction);

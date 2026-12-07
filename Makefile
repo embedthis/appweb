@@ -85,6 +85,8 @@ test-linux:
 import:
 	pak sync
 	@cp paks/http/doc/api/http.html paks/mpr/doc/api/mpr.html paks/osdep/doc/api/osdep.html doc/api/
+	@cp paks/http/doc/contents/man/http.1 paks/http/doc/contents/man/http.txt paks/http/doc/contents/man/http.html doc/man/
+	@cp paks/watchdog/doc/contents/man/watchdog.1 paks/watchdog/doc/contents/man/watchdog.txt paks/watchdog/doc/contents/man/watchdog.html doc/man/
 	@bash test/utils/check-amalgamation.sh
 	@bash bin/vendor-manifest.sh write
 

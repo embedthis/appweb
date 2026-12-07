@@ -1,5 +1,6 @@
 /*
-    diagnostics.tst.ts - The warning set catches a non-literal format string with arguments and an if/else whose branches are identical
+    diagnostics.tst.ts - The warning set catches a non-literal format string with arguments, sizeof a function and an
+    if/else whose branches are identical
  */
 
 import {ttrue} from '@embedthis/testme'
@@ -29,6 +30,7 @@ function sections(file: string): Map<string, string> {
 for (let file of readdirSync(DIR).filter(f => f.endsWith('.make'))) {
     for (let [config, cflags] of sections(file)) {
         check(cflags.includes('-Wformat-nonliteral'), `${file} ${config}: no -Wformat-nonliteral`)
+        check(cflags.includes('-Wpointer-arith'), `${file} ${config}: no -Wpointer-arith`)
         if (/_(linux|freebsd)$/.test(config)) {
             check(cflags.includes('-Wduplicated-branches'), `${file} ${config}: no -Wduplicated-branches`)
         }
@@ -51,6 +53,8 @@ if (platform) {
         'clean code must compile with the release flags')
     check(!compiles('nonliteral', '#include <stdio.h>\nvoid f(const char *s, int n) { printf(s, n); }\n'),
         'a non-literal format string with arguments must fail a -Werror build')
+    check(!compiles('function-size', 'void g(void);\nunsigned long f(void) { return sizeof(g); }\n'),
+        'sizeof a function must fail a -Werror build')
     if (platform == 'linux') {
         check(!compiles('branches', 'int f(int a) { int n = 0; if (a) { n++; } else { n++; } return n; }\n'),
             'an if/else with identical branches must fail a -Werror build')

@@ -11,11 +11,15 @@
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1a38bb895e832d5e4da727510b895f46da" class="nameRef">httpCgiInit</a>(Http *http, MprModule *mp)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Initialize the CGI handler module.</td></tr>
 <tr class="apiDef"><td class="apiType">void</td><td><a href="#appweb_8h_1a0625b7b754d921353acac4505eb9de02" class="nameRef">maAddDirective</a>(cchar *directive, <a href="#appweb_8h_1a77e98d350eaa12e72d0caee671b4d0d2" class="ref">MaDirective</a> proc)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Define a new appweb configuration file directive.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1a37f64e0a0f320c41e3d90c9a09becc6a" class="nameRef">maChangeRoot</a>(cchar *dir)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Change the root directory of the process.</td></tr>
+<tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1a6ee514a5426cab70d5abca55af9a8a77" class="nameRef">maCheckBlockClose</a>(<a href="#struct_ma_state" class="ref">MaState</a> *state, cchar *key)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Check that a closing block directive matches the block it closes.</td></tr>
+<tr class="apiDef"><td class="apiType">bool</td><td><a href="#appweb_8h_1ad2a120f5907cf550d16cac6170469043" class="nameRef">maCheckCgiParamNames</a>(HttpStream *stream, MprJson *params, cchar *prefix)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Check that no two request parameters fold to one CGI variable name.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1a3a076271dc5d0227cf3e4c79dcb3f026" class="nameRef">maConfigureServer</a>(cchar *configFile, cchar *home, cchar *documents, cchar *ip, int port)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Configure a web server.</td></tr>
+<tr class="apiDef"><td class="apiType">cchar *</td><td><a href="#appweb_8h_1aa287853d40fc68c270d09800f0bcaf6e" class="nameRef">maGetGatewayCookies</a>(HttpStream *stream, cchar *cookies)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Get the Cookie header value a CGI or FastCGI program, or a proxied backend, receives.</td></tr>
 <tr class="apiDef"><td class="apiType">char *</td><td><a href="#appweb_8h_1a2fa468906087c5703a5b71b6b2612ba6" class="nameRef">maGetNextArg</a>(char *s, char **tok)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Get the next argument in a directive.</td></tr>
 <tr class="apiDef"><td class="apiType">bool</td><td><a href="#appweb_8h_1a1aa32e9199be88c4b2228f11d3c3c430" class="nameRef">maIsChrooted</a>(void)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Test if the process has changed its root directory.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1a94cd7d8346894055cff0fc79dcd09a48" class="nameRef">maLoadModule</a>(cchar *name, cchar *libname)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Load an appweb module.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1aa70fb4c9b9835739719c049af17180ef" class="nameRef">maLoadModules</a>(void)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Load default modules.</td></tr>
+<tr class="apiDef"><td class="apiType">char *</td><td><a href="#appweb_8h_1a1c3e72ba2f363111a03a2207b8bdf66b" class="nameRef">maMakeCgiVarName</a>(cchar *prefix, cchar *key)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Make the environment variable name a CGI or FastCGI program receives.</td></tr>
 <tr class="apiDef"><td class="apiType">bool</td><td><a href="#appweb_8h_1ac5c32fbf26b7094edb56e364f952ce72" class="nameRef">maParseCgiResponse</a>(HttpStream *stream, MprBuf *buf, cchar *label, bool eof, cchar **location, MprOff *declaredLength)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Parse the response headers of a CGI or FastCGI program.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1ae9c5d28320c9ebe7f2a6e810215be37c" class="nameRef">maParseConfig</a>(cchar *path)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Parse an Appweb configuration file.</td></tr>
 <tr class="apiDef"><td class="apiType">int</td><td><a href="#appweb_8h_1af65d5f6135abce2b2cbf625e02a5d1f4" class="nameRef">maParseFile</a>(<a href="#struct_ma_state" class="ref">MaState</a> *state, cchar *path)</td></tr><tr class="apiBrief"><td>&nbsp;</td><td>Parse a configuration file with state context.</td></tr>
@@ -110,6 +114,9 @@
 <tr><td class="param">HttpAuth *</td><td>auth</td><td>
 Quick alias for route-&gt;auth.
 </td></tr>
+<tr><td class="param">char *</td><td>block</td><td>
+Name of the block directive that opened this state, without the &quot;&lt;&quot;.
+</td></tr>
 <tr><td class="param">int</td><td>conditional</td><td>
 True if this state was opened by an if directive.
 </td></tr>
@@ -139,6 +146,9 @@ Parsing flags.
 </td></tr>
 <tr><td class="param">HttpHost *</td><td>host</td><td>
 Current host.
+</td></tr>
+<tr><td class="param"><a class="ref" href="#struct_mpr_list" >MprList</a> *</td><td>inheritedSsl</td><td>
+Host TLS configurations a VirtualHost has inherited (top state only).
 </td></tr>
 <tr><td class="param">char *</td><td>key</td><td>
 Current directive being parsed.
@@ -206,12 +216,51 @@ Top level state.
   </div>
   <div class="apiDetail">
 <p>Change the root directory of the process.</p>
-    <dl><dt><b>Description</b>:</dt><dd>Calls chroot() and then changes to the new root, so the working directory stays inside the jail. This is the single entry point for both the <ndash/>chroot option and the Chroot directive. Root can leave a chroot, so a server that has changed root must not continue to serve as root (see <a class="ref" href="#appweb_8h_1a1aa32e9199be88c4b2228f11d3c3c430">maIsChrooted</a>).</dd></dl>
+    <dl><dt><b>Description</b>:</dt><dd>Calls chroot() and then changes to the new root, so the working directory stays inside the jail. Used by both the <ndash/>chroot option and the Chroot directive. Root can leave a chroot, so a server that has changed root must not continue to serve as root (see <a class="ref" href="#appweb_8h_1a1aa32e9199be88c4b2228f11d3c3c430">maIsChrooted</a>).</dd></dl>
     <dl><dt>Parameters:</dt><dd>
     <table class="parameters" title="Parameters">
     <tr><td class="param">dir</td><td>Directory to make the new root.</td></tr>
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Zero if successful, otherwise a negative MPR error code.</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
+  </div>
+</div>
+<a name="appweb_8h_1a6ee514a5426cab70d5abca55af9a8a77"></a>
+<div class="api">
+  <div class="prototype">
+    int
+    maCheckBlockClose
+(<a href="#struct_ma_state" class="ref">MaState</a> *state, cchar *key)
+  </div>
+  <div class="apiDetail">
+<p>Check that a closing block directive matches the block it closes.</p>
+    <dl><dt><b>Description</b>:</dt><dd>A block directive records its name in the state it pushes. Every closing directive must call this before popping so that &quot;&lt;/Route&gt;&quot; cannot close an &quot;&lt;If&gt;&quot;. On a mismatch the error is logged.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">state</td><td>Current config parse state.</td></tr>
+    <tr><td class="param">key</td><td>Closing directive key, e.g. &quot;&lt;/Route&quot;.</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>Zero if the closer matches the open block, otherwise MPR_ERR_BAD_SYNTAX.</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
+  </div>
+</div>
+<a name="appweb_8h_1ad2a120f5907cf550d16cac6170469043"></a>
+<div class="api">
+  <div class="prototype">
+    bool
+    maCheckCgiParamNames
+(HttpStream *stream, MprJson *params, cchar *prefix)
+  </div>
+  <div class="apiDetail">
+<p>Check that no two request parameters fold to one CGI variable name.</p>
+    <dl><dt><b>Description</b>:</dt><dd>Reject the request with HTTP 400 if two names collide after CGI normalization.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">stream</td><td>HttpStream object.</td></tr>
+    <tr><td class="param">params</td><td>Request parameters.</td></tr>
+    <tr><td class="param">prefix</td><td>Prefix the parameter names are exported with. May be null.</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>True if every exported name is distinct, false if the request has been failed.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
   </div>
 </div>
@@ -235,6 +284,25 @@ Top level state.
     </table></dd></dl>
     <dl><dt>Returns:</dt><dd>Zero if successful, otherwise a negative MPR error code. See the Appweb log for diagnostics.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
+  </div>
+</div>
+<a name="appweb_8h_1aa287853d40fc68c270d09800f0bcaf6e"></a>
+<div class="api">
+  <div class="prototype">
+    cchar *
+    maGetGatewayCookies
+(HttpStream *stream, cchar *cookies)
+  </div>
+  <div class="apiDetail">
+<p>Get the Cookie header value a CGI or FastCGI program, or a proxied backend, receives.</p>
+    <dl><dt><b>Description</b>:</dt><dd>Strip the session cookie on authenticated routes or when it identifies a live local session. Forward all other cookies.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">stream</td><td>HttpStream object.</td></tr>
+    <tr><td class="param">cookies</td><td>Cookie request header value. May be null.</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>The cookie header value, or null if no cookie remains.</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
   </div>
 </div>
 <a name="appweb_8h_1a2fa468906087c5703a5b71b6b2612ba6"></a>
@@ -302,6 +370,25 @@ Top level state.
     <dl><dt><b>API</b> Stability:</dt><dd>Stable.</dd></dl>
   </div>
 </div>
+<a name="appweb_8h_1a1c3e72ba2f363111a03a2207b8bdf66b"></a>
+<div class="api">
+  <div class="prototype">
+    char *
+    maMakeCgiVarName
+(cchar *prefix, cchar *key)
+  </div>
+  <div class="apiDetail">
+<p>Make the environment variable name a CGI or FastCGI program receives.</p>
+    <dl><dt><b>Description</b>:</dt><dd>Join the prefix and key, upper-case the result and map hyphens to underscores, as RFC 3875 requires for request header names. Callers must test the result with httpIsCgiVarBlocked before exporting it.</dd></dl>
+    <dl><dt>Parameters:</dt><dd>
+    <table class="parameters" title="Parameters">
+    <tr><td class="param">prefix</td><td>Prefix to prepend, such as &quot;HTTP_&quot;. May be null.</td></tr>
+    <tr><td class="param">key</td><td>Request header, parameter or variable name.</td></tr>
+    </table></dd></dl>
+    <dl><dt>Returns:</dt><dd>The allocated variable name.</dd></dl>
+    <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
+  </div>
+</div>
 <a name="appweb_8h_1ac5c32fbf26b7094edb56e364f952ce72"></a>
 <div class="api">
   <div class="prototype">
@@ -318,10 +405,10 @@ Top level state.
     <tr><td class="param">buf</td><td>Buffer holding the program&apos;s output.</td></tr>
     <tr><td class="param">label</td><td>Gateway name used in error messages.</td></tr>
     <tr><td class="param">eof</td><td>True if the program has finished writing, so an unterminated header block is complete.</td></tr>
-    <tr><td class="param">location</td><td>Set to the Location header value. If NULL, a Location header redirects immediately.</td></tr>
+    <tr><td class="param">location</td><td>Set to the Location header value. If NULL, a Location header redirects once the headers are parsed.</td></tr>
     <tr><td class="param">declaredLength</td><td>Set to the Content-Length header value.</td></tr>
     </table></dd></dl>
-    <dl><dt>Returns:</dt><dd>True if the headers were parsed or there are none. False if more output is needed or the response is invalid, in which case stream-&gt;error is set.</dd></dl>
+    <dl><dt>Returns:</dt><dd>True if the headers were parsed or there are none. False if more output is needed, the response is invalid (stream-&gt;error is set), or the response has already been replaced or finished, in which case the output must be discarded.</dd></dl>
     <dl><dt><b>API</b> Stability:</dt><dd>Internal.</dd></dl>
   </div>
 </div>

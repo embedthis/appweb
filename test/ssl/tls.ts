@@ -31,6 +31,7 @@ function quote(value: string): string {
       insecure    do not verify the server
       clientCert  client certificate, PEM
       key         its private key, PEM
+      cipher      negotiate TLS 1.2 offering only this OpenSSL cipher list
  */
 export async function get(url: string, opts: any = {}): Promise<string> {
     let target = new URL(url)
@@ -114,6 +115,9 @@ async function sclient(url: string, opts: any, feed: string): Promise<string> {
     }
     if (opts.key) {
         args.push('-key', opts.key)
+    }
+    if (opts.cipher) {
+        args.push('-tls1_2', '-cipher', opts.cipher)
     }
 
     return await Cmd.sh(feed + " | openssl s_client " + args.map(quote).join(' ') + " 2>&1")

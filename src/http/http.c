@@ -135,6 +135,7 @@ static HttpStream *getStream(Request *req);
 static int      initSettings(void);
 static int      initSsl(void);
 static bool     isPort(cchar *name);
+static bool     isCredentialHeader(cchar *key);
 static bool     isSameOrigin(HttpUri *a, HttpUri *b);
 static void     manageApp(App *ap, int flags);
 static void     manageRequest(Request *req, int flags);
@@ -1173,16 +1174,29 @@ static void parseStatus(HttpStream *stream)
 }
 
 
+static bool isCredentialHeader(cchar *key)
+{
+    return scaselessmatch(key, "Authorization") || scaselessmatch(key, "Proxy-Authorization") ||
+           scaselessmatch(key, "Cookie");
+}
+
+
 static void prepHeaders(Request *req)
 {
     HttpStream  *stream;
     MprKeyValue *header;
     char        *seq, *url;
+    bool        sameOrigin;
     int         next;
     static int  sequence = 0;
 
     stream = req->stream;
+    sameOrigin = isSameOrigin(req->origin, req->uri);
     for (next = 0; (header = mprGetNextItem(app->headers, &next)) != 0; ) {
+        if (!sameOrigin && isCredentialHeader(header->key)) {
+            //  Like --user credentials, credential headers are only sent to the origin they were given for
+            continue;
+        }
         if (scaselessmatch(header->key, "User-Agent")) {
             httpSetHeaderString(stream, header->key, header->value);
         } else {

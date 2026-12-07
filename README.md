@@ -55,9 +55,9 @@ To meet this need, the [EmbedThis Builder](https://www.embedthis.com/builder/) c
 
 ## EU Cyber Resilience Act
 
-The open source release of Appweb, published in the public GitHub repository, does not carry CRA conformity documentation. A manufacturer that integrates Appweb into a product placed on the EU market is responsible for that product's conformity with the Cyber Resilience Act (Regulation (EU) 2024/2847).
+The open source release of Appweb, published in the public GitHub repository, and evaluation snapshots do not carry CRA conformity documentation. A manufacturer that integrates Appweb into a product placed on the EU market is responsible for that product's conformity with the Cyber Resilience Act (Regulation (EU) 2024/2847).
 
-CRA conformity is offered with the commercial Appweb product. Its source distribution includes the EU Declaration of Conformity, the Annex II user information and a software bill of materials, backed by Embedthis vulnerability handling over a stated support period. Contact [sales@embedthis.com](mailto:sales@embedthis.com).
+CRA conformity is offered with commercial Appweb releases. The source distribution of a numbered commercial release includes the EU Declaration of Conformity, the Annex II user information and a software bill of materials, backed by Embedthis vulnerability handling over a stated support period. Contact [sales@embedthis.com](mailto:sales@embedthis.com).
 
 
 ## Licensing

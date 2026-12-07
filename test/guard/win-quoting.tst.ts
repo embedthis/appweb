@@ -12,7 +12,7 @@ const MPR_C = ROOT.join('src/mpr/mprLib.c')
 let source = stripComments(await read(MPR_C))
 
 //  1. The encoder must still be there to guard
-let prep = definition(source, /static\s+void\s+prepWinCommand\s*\(/g)
+let prep = definition(source, /static\s+int\s+prepWinCommand\s*\(/g)
 ttrue(prep.length > 0, 'prepWinCommand is not defined in the shipped mprLib.c')
 
 /*

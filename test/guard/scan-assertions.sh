@@ -21,34 +21,44 @@
 set -u
 TESTDIR="${1:-.}"
 
-ASSERTIONS='ttrue|tfalse|teq|tneq|tmatch|tcontains|tfail|tskip|teqi|tlti|tgti'
-
-strip() {
-    perl -0777 -pe 's{/\*.*?\*/}{ my $c = $&; $c =~ s/[^\n]//g; $c }gse; s{//[^\n]*}{}g' "$1"
-}
-
-asserts() {
-    strip "$1" | grep -qE "\b($ASSERTIONS)\s*\("
-}
-
+#   One perl process scans every file. Forking perl and grep per file took most of the guard's
+#   60 second budget on Windows, where process creation is slow.
+#
 find "$TESTDIR" -name '*.tst.ts' -not -path '*/node_modules/*' -not -path '*/.testme/*' \
-    -not -path '*/guard/*' | sort | while read -r f; do
+    -not -path '*/guard/*' | sort | perl -e '
+    use File::Basename;
+    my $assertions = qr/\b(ttrue|tfalse|teq|tneq|tmatch|tcontains|tfail|tskip|teqi|tlti|tgti)\s*\(/;
 
-    if asserts "$f"; then
-        continue
-    fi
+    sub strip {
+        my ($path) = @_;
+        open(my $fh, "<", $path) or return undef;
+        local $/;
+        my $text = <$fh>;
+        close($fh);
+        $text =~ s{/\*.*?\*/}{ my $c = $&; $c =~ s/[^\n]//g; $c }gse;
+        $text =~ s{//[^\n]*}{}g;
+        return $text;
+    }
 
-    #   No direct assertion. Follow relative imports one level before declaring it inert.
-    found=""
-    for spec in $(strip "$f" | grep -oE "from ['\"]\\.[^'\"]*['\"]" | sed "s/from ['\"]//; s/['\"]$//"); do
-        helper="$(dirname "$f")/${spec}.ts"
-        if [ -f "$helper" ] && asserts "$helper"; then
-            found=1
-            break
-        fi
-    done
+    sub asserts {
+        my $text = strip($_[0]);
+        return defined($text) && $text =~ $assertions;
+    }
 
-    if [ -z "$found" ]; then
-        echo "$f"
-    fi
-done
+    while (my $f = <STDIN>) {
+        chomp($f);
+        my $text = strip($f);
+        next if defined($text) && $text =~ $assertions;
+
+        #   No direct assertion. Follow relative imports one level before declaring it inert.
+        my $found = 0;
+        while (defined($text) && $text =~ /from [\x27"](\.[^\x27"]*)[\x27"]/g) {
+            my $helper = dirname($f) . "/" . $1 . ".ts";
+            if (-f $helper && asserts($helper)) {
+                $found = 1;
+                last;
+            }
+        }
+        print "$f\n" unless $found;
+    }
+'

@@ -25,6 +25,7 @@ const STALE = [
     /\bmax\.conf\b/,
     /\bmain\.me\b/,
     /\bMakeMe\b/,
+    /\bappman\b/i,
 ]
 
 for (let file of files) {
@@ -36,4 +37,42 @@ for (let file of files) {
         }
         ttrue(!stale && !platform)
     })
+}
+
+/*
+    The user information's build section names the hardening flags an integrator copies into their own build. Every
+    hardening flag the project files set must be named there, a flag it says the projects set must be in them, and a
+    flag it says they do not set must not be.
+ */
+let info = files.find(f => f.endsWith('user-information.md'))
+let premake = readFileSync(resolve(TOP, 'projects/premake5.lua'), 'utf8')
+if (info) {
+    let text = readFileSync(resolve(TOP, info), 'utf8')
+    let section = (/^### 7\.2 [^\n]*\n([\s\S]*?)(?=^#)/m.exec(text) || ['', ''])[1]
+    ttrue(section.length > 0, `${info} has a section 7.2`)
+
+    let hardening = new RegExp('"(-fstack-[a-z-]+|-D_FORTIFY_SOURCE=\\d|-Wl,-z,[^"]+|-fPIE|-pie|' +
+        '/(?:GS|DYNAMICBASE|NXCOMPAT|HIGHENTROPYVA|guard:cf|CETCOMPAT))"', 'g')
+    let shipped = [...premake.matchAll(hardening)].map(m => m[1])
+    ttrue(shipped.includes('-fstack-protector-strong'), 'projects/premake5.lua sets hardening flags')
+    for (let flag of new Set(shipped)) {
+        let named = section.includes(flag) || (flag == '/guard:cf' && section.includes('Control Flow Guard'))
+        if (!named) {
+            console.log(`${info} section 7.2 omits ${flag}, which projects/premake5.lua sets`)
+        }
+        ttrue(named)
+    }
+    for (let sentence of section.split(/(?<=\.)\s+/)) {
+        let negated = /\bdo(es)? not (enable|request|set)\b/.test(sentence)
+        let flags = [...sentence.matchAll(/`([^`]+)`/g)].flatMap(m => m[1].split(/\s+/))
+            .filter(token => /^(-[A-Za-z]|\/[A-Z])/.test(token))
+        for (let flag of flags) {
+            let set = premake.includes(`"${flag}"`) || premake.includes(` ${flag}"`) || premake.includes(`"${flag} `)
+            if (set == negated) {
+                console.log(`${info} section 7.2 says the projects ${negated ? 'do not set' : 'set'} ${flag}: ` +
+                    `projects/premake5.lua ${set ? 'sets' : 'does not set'} it`)
+            }
+            ttrue(set != negated)
+        }
+    }
 }

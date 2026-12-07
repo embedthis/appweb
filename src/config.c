@@ -18,6 +18,7 @@ static bool    chrooted;
 static int addCondition(MaState *state, cchar *name, cchar *condition, int flags);
 static int addUpdate(MaState *state, cchar *name, cchar *details, int flags);
 static int conditionalDefinition(MaState *state, cchar *key);
+static void closeBlock(MaState *state);
 static int configError(MaState *state, cchar *key);
 static MaState *createState(void);
 static char *getDirective(char *line, char **valuep);
@@ -27,7 +28,7 @@ static int parseInit(void);
 static int setTarget(MaState *state, cchar *name, cchar *details);
 
 #if ME_COM_SSL
-static void checkSsl(MaState *state);
+static int checkSsl(MaState *state, bool modify);
 #endif
 
 /******************************************************************************/
@@ -69,6 +70,8 @@ PUBLIC int maLoadModules(void)
  */
 PUBLIC int configureHandlers(HttpRoute *route)
 {
+    // Never serve script source; handlers added below for these extensions replace this mapping
+    httpAddRouteHandler(route, "errorHandler", ME_HTTP_SCRIPT_EXTENSIONS);
 #if ME_COM_CGI
     if (httpLookupStage("cgiHandler")) {
         char *path;
@@ -170,6 +173,10 @@ PUBLIC int maParseConfig(cchar *path)
         return rc;
     }
     httpFinalizeRoute(route);
+    // Finalization propagates configuration errors to ancestor routes
+    if (route->error) {
+        return MPR_ERR_BAD_STATE;
+    }
 
     if (!json && (rc = httpCheckAuthorization(route)) < 0) {
         return rc;
@@ -214,7 +221,7 @@ static int parseFileInner(MaState *state, cchar *path)
     assert(state);
     assert(path && *path);
 
-    // A closing directive may not pop below the state this file was opened with
+    // A closing directive may not pop below this file's initial state
     floor = state;
 
     if (openConfig(state, path) < 0) {
@@ -259,7 +266,7 @@ static int parseFileInner(MaState *state, cchar *path)
     }
     /* EOF */
     if (state->prev && state->file == state->prev->file) {
-        //  An unclosed block is never finalized, so the route and the authentication it configures would be dropped
+        // An unclosed block is never finalized, so its route and authentication would be dropped
         mprLog("error appweb config", 0, "Unclosed directives in %s", state->filename);
         while (state->prev && state->file == state->prev->file) {
             state = state->prev;
@@ -275,14 +282,10 @@ static int parseFileInner(MaState *state, cchar *path)
 /*
     Action mimeType program
 
-    The program is tokenized with %T so ${HOME} and friends expand. %S leaves the text verbatim, so
-    "${HOME}/utils/php.cgi" would resolve to a literal directory named "${HOME}". %P is not used: it
-    would also make the program absolute against Home, and a bare program name is legitimately
-    resolved from PATH by mprSearchPath.
+    The program is tokenized with %T so ${HOME} expands. %P is not used: a bare program name must resolve from PATH.
 
-    NOTE: the mime table is shared by reference with the parent route (route->mimeTypes), so an
-    Action inside a <Route> block writes into the same table every other route reads. Action is
-    effectively server-wide wherever it appears, and the last one parsed for a given MIME type wins.
+    NOTE: the mime table is shared with the parent route, so Action is server-wide wherever it appears and the last
+    one parsed for a MIME type wins.
  */
 static int actionDirective(MaState *state, cchar *key, cchar *value)
 {
@@ -349,6 +352,8 @@ static int addLanguageSuffixDirective(MaState *state, cchar *key, cchar *value)
         flags |= HTTP_LANG_AFTER;
     } else if (scaselessmatch(position, "before")) {
         flags |= HTTP_LANG_BEFORE;
+    } else if (position) {
+        return configError(state, key);
     }
     httpAddRouteLanguageSuffix(state->route, lang, ext, flags);
     return 0;
@@ -454,13 +459,54 @@ static int aliasDirective(MaState *state, cchar *key, cchar *value)
             a leading slash.
          */
         alias = httpCreateAliasRoute(state->route, prefix, path, 0);
+    } else {
+        alias = httpCreateAliasRoute(state->route, sjoin("^", prefix, NULL), 0, 0);
+    }
+    if (!alias) {
+        mprLog("error appweb config", 0, "Cannot create Alias route for %s", prefix);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (info.isDir) {
         httpSetRouteAliasPattern(alias, prefix);
         httpSetRouteTarget(alias, "run", "$1");
     } else {
-        alias = httpCreateAliasRoute(state->route, sjoin("^", prefix, NULL), 0, 0);
         httpSetRouteTarget(alias, "run", path);
     }
     httpFinalizeRoute(alias);
+    return 0;
+}
+
+
+/*
+    Parse "from ADDRESS" for Allow and Deny. Return a numeric IP address or "all". Names, networks and prefixes are refused.
+ */
+static cchar *getClientAddress(MaState *state, cchar *key, cchar *value)
+{
+    struct in_addr  addr4;
+    struct in6_addr addr6;
+    char            *from, *spec, buf[INET6_ADDRSTRLEN];
+
+    if (!maTokenize(state, value, "%S %S", &from, &spec) || !scaselessmatch(from, "from")) {
+        return 0;
+    }
+    if (scaselessmatch(spec, "all")) {
+        return "all";
+    }
+    if (inet_pton(AF_INET, spec, &addr4) == 1 && inet_ntop(AF_INET, &addr4, buf, sizeof(buf))) {
+        return sclone(buf);
+    }
+    if (inet_pton(AF_INET6, spec, &addr6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&addr6)) {
+            memcpy(&addr4, &addr6.s6_addr[12], sizeof(addr4));
+            if (inet_ntop(AF_INET, &addr4, buf, sizeof(buf))) {
+                return sclone(buf);
+            }
+        } else if (inet_ntop(AF_INET6, &addr6, buf, sizeof(buf))) {
+            return sclone(buf);
+        }
+    }
+    mprLog("error appweb config", 0, "%s \"%s\" is not a numeric IP address or \"all\". Host names and networks "
+           "are not supported. At line %d in %s", key, spec, state->lineNumber, state->filename);
     return 0;
 }
 
@@ -470,12 +516,15 @@ static int aliasDirective(MaState *state, cchar *key, cchar *value)
  */
 static int allowDirective(MaState *state, cchar *key, cchar *value)
 {
-    char *from, *spec;
+    cchar *client;
 
-    if (!maTokenize(state, value, "%S %S", &from, &spec)) {
+    if ((client = getClientAddress(state, key, value)) == 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetAuthAllow(state->auth, spec);
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    httpSetAuthAllow(state->auth, client);
     return addCondition(state, "allowDeny", 0, 0);
 }
 
@@ -514,9 +563,20 @@ static int authTypeDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?S ?*", &type, &realm, &details)) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpSetAuthType(state->auth, type, details) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
+#if !ME_COM_ESP
+    if (smatch(type, "app") && (state->auth->flags & HTTP_AUTH_REQUIRED)) {
+        mprLog("error appweb config", 0, "AuthType app does not enforce the Require already configured for this "
+               "route: that type leaves access control to the application and this server has no application "
+               "handler. At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
+    }
+#endif
 #if !ME_COM_SSL
     if (smatch(type, "basic") || smatch(type, "form")) {
         mprLog("warn appweb config", 0,
@@ -713,14 +773,87 @@ static int cgiPrefixDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S", &prefix)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetRouteEnvPrefix(state->route, prefix);
+    if (httpSetRouteEnvPrefix(state->route, prefix) < 0) {
+        mprLog("error appweb config", 0, "CgiPrefix \"%s\" is empty, begins with HTTP_ or HTTP-, or names a reserved variable",
+            prefix);
+        return MPR_ERR_BAD_ARGS;
+    }
     return 0;
 }
 
 
-PUBLIC int maChangeRoot(cchar *dir)
-{
 #if ME_UNIX_LIKE
+// Resolve log paths before chroot, while relative paths still use the original working directory.
+static int relocateLogPath(cchar **pathp, cchar *jail)
+{
+    cchar *path;
+    char  *abs;
+
+    path = *pathp;
+    if (!path || *path == '\0' || smatch(path, "stdout") || smatch(path, "stderr") || smatch(path, "-")) {
+        return 0;
+    }
+    abs = mprGetAbsPath(path);
+    if (!mprIsPathContained(abs, jail)) {
+        mprLog("error appweb", 0, "Log %s is outside the chroot %s and could not be rotated. "
+               "Define the log inside the jail or use Chroot before the log", abs, jail);
+        return MPR_ERR_BAD_STATE;
+    }
+    *pathp = mprJoinPath("/", mprGetRelPath(abs, jail));
+    return 0;
+}
+
+
+static void addTrace(MprList *traces, HttpTrace *trace)
+{
+    if (trace && mprLookupItem(traces, trace) < 0) {
+        mprAddItem(traces, trace);
+    }
+}
+
+
+// Also visit routes under construction: they can share a trace object before belonging to a host.
+static int relocateLogs(MaState *state, cchar *jail)
+{
+    HttpHost  *host;
+    HttpRoute *route;
+    HttpTrace *trace;
+    MprList   *traces;
+    MaState   *sp;
+    int       nextHost, nextRoute, next;
+
+    if (relocateLogPath(&MPR->logPath, jail) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    traces = mprCreateList(0, 0);
+    addTrace(traces, HTTP->trace);
+    for (ITERATE_ITEMS(HTTP->hosts, host, nextHost)) {
+        if (host->defaultRoute) {
+            addTrace(traces, host->defaultRoute->trace);
+        }
+        for (ITERATE_ITEMS(host->routes, route, nextRoute)) {
+            addTrace(traces, route->trace);
+        }
+    }
+    for (sp = state; sp; sp = sp->prev) {
+        if (sp->route) {
+            addTrace(traces, sp->route->trace);
+        }
+    }
+    for (ITERATE_ITEMS(traces, trace, next)) {
+        if (relocateLogPath(&trace->path, jail) < 0) {
+            return MPR_ERR_BAD_STATE;
+        }
+    }
+    return 0;
+}
+
+
+static int changeRoot(MaState *state, cchar *dir)
+{
+    if (relocateLogs(state, dir) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (chroot(dir) < 0) {
         if (errno == EPERM) {
             mprLog("error appweb", 0, "Must be super user to use chroot");
@@ -729,7 +862,7 @@ PUBLIC int maChangeRoot(cchar *dir)
         }
         return MPR_ERR_CANT_ACCESS;
     }
-    //  Keep the working directory inside the jail
+    // Keep the working directory inside the jail
     if (chdir("/") < 0) {
         mprLog("error appweb", 0, "Cannot change directory to the root of %s, errno %d", dir, errno);
         return MPR_ERR_CANT_ACCESS;
@@ -737,6 +870,14 @@ PUBLIC int maChangeRoot(cchar *dir)
     chrooted = 1;
     mprLog("info appweb", 2, "Chroot to: \"%s\"", dir);
     return 0;
+}
+#endif /* ME_UNIX_LIKE */
+
+
+PUBLIC int maChangeRoot(cchar *dir)
+{
+#if ME_UNIX_LIKE
+    return changeRoot(NULL, dir);
 #else
     mprLog("error appweb", 0, "Chroot is not supported on this operating system");
     return MPR_ERR_BAD_STATE;
@@ -767,15 +908,16 @@ static int chrootDirective(MaState *state, cchar *key, cchar *value)
     char   *home;
 
     home = httpMakePath(state->route, state->configDir, value);
-    if (chdir(home) < 0) {
-        mprLog("error appweb config", 0, "Cannot change working directory to %s", home);
-        return MPR_ERR_CANT_OPEN;
-    }
     if (state->route->flags & HTTP_ROUTE_NO_LISTEN) {
         /* Not running a web server */
+        if (chdir(home) < 0) {
+            mprLog("error appweb config", 0, "Cannot change working directory to %s", home);
+            return MPR_ERR_CANT_OPEN;
+        }
         mprLog("info appweb config", 2, "Change directory to: \"%s\"", home);
     } else {
-        if (maChangeRoot(home) < 0) {
+        // Relative log paths resolve from the current directory, so change root first
+        if (changeRoot(state, home) < 0) {
             return MPR_ERR_BAD_SYNTAX;
         }
         /*
@@ -804,11 +946,16 @@ static int chrootDirective(MaState *state, cchar *key, cchar *value)
  */
 static int closeDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (state->prev == 0) {
-        mprLog("error appweb config", 0, "Too many closing blocks. At line %d in %s", state->lineNumber,
-               state->filename);
+    if (maCheckBlockClose(state, key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    closeBlock(state);
+    return 0;
+}
+
+
+static void closeBlock(MaState *state)
+{
     /*
         The order of route finalization will be from the inside. Route finalization causes the route to be added
         to the enclosing host. This ensures that nested routes are defined BEFORE outer/enclosing routes.
@@ -817,7 +964,6 @@ static int closeDirective(MaState *state, cchar *key, cchar *value)
         httpFinalizeRoute(state->route);
     }
     maPopState(state);
-    return 0;
 }
 
 
@@ -855,6 +1001,10 @@ static int conditionDirective(MaState *state, cchar *key, cchar *value)
 
     if (!maTokenize(state, value, "%! ?S ?*", &not, &name, &details)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if ((scaselessmatch(name, "auth") || scaselessmatch(name, "allowDeny")) &&
+        httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
     }
     return addCondition(state, name, details, not ? HTTP_ROUTE_NOT : 0);
 }
@@ -940,7 +1090,10 @@ static int defenseDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?*", &name, &args)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpAddDefense(name, NULL, args);
+    if (httpAddDefense(name, NULL, args) < 0) {
+        mprLog("error appweb config", 0, "Defense \"%s\" names an unknown remedy", name);
+        return MPR_ERR_BAD_STATE;
+    }
     return 0;
 }
 #endif
@@ -958,12 +1111,15 @@ static int defaultLanguageDirective(MaState *state, cchar *key, cchar *value)
  */
 static int denyDirective(MaState *state, cchar *key, cchar *value)
 {
-    char *from, *spec;
+    cchar *client;
 
-    if (!maTokenize(state, value, "%S %S", &from, &spec)) {
+    if ((client = getClientAddress(state, key, value)) == 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    httpSetAuthDeny(state->auth, spec);
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+    httpSetAuthDeny(state->auth, client);
     return addCondition(state, "allowDeny", 0, 0);
 }
 
@@ -1024,7 +1180,7 @@ static int elseDirective(MaState *state, cchar *key, cchar *value)
         mprLog("error appweb config", 0, "<else> without <if>. At line %d in %s", state->lineNumber, state->filename);
         return MPR_ERR_BAD_SYNTAX;
     }
-    // The else branch runs only when the if branch did not and the enclosing block is itself enabled
+    // Enabled only if the if branch was not and the enclosing block is
     state->enabled = state->prev->enabled && !state->enabled;
     return 0;
 }
@@ -1083,7 +1239,10 @@ static int errorLogDirective(MaState *state, cchar *key, cchar *value)
             option = ssplit(option, " =\t,", &ovalue);
             ovalue = strim(ovalue, "\"'", MPR_TRIM_BOTH);
             if (smatch(option, "size")) {
-                size = (ssize) httpGetNumber(ovalue);
+                if (httpGetSize(ovalue, &size) < 0) {
+                    mprLog("error appweb config", 0, "%s size %s does not fit this platform", key, ovalue);
+                    return MPR_ERR_BAD_SYNTAX;
+                }
 
             } else if (smatch(option, "level")) {
                 level = atoi(ovalue);
@@ -1281,13 +1440,20 @@ static int ignoreEncodingErrorsDirective(MaState *state, cchar *key, cchar *valu
 
 
 /*
-    <Include pattern>
+    Include pattern
+    IncludeOptional pattern
+
+    A pattern that matches no file is an error because the missing files usually carry authentication and access
+    rules. IncludeOptional accepts a pattern that matches nothing and a file that does not exist.
  */
 static int includeDirective(MaState *state, cchar *key, cchar *value)
 {
     MprList *includes;
     char    *path, *pattern, *include;
+    bool    optional;
     int     next;
+
+    optional = scaselessmatch(key, "IncludeOptional");
 
     /*
         Must use %S and not %P because the path is relative to the appweb.conf file and not to the route home
@@ -1298,6 +1464,9 @@ static int includeDirective(MaState *state, cchar *key, cchar *value)
     value = mprGetAbsPath(mprJoinPath(state->configDir, httpExpandRouteVars(state->route, value)));
 
     if (strpbrk(value, "^$*+?([|{") == 0) {
+        if (optional && !mprPathExists(value, R_OK)) {
+            return 0;
+        }
         if (maParseFile(state, value) < 0) {
             return MPR_ERR_CANT_OPEN;
         }
@@ -1306,6 +1475,11 @@ static int includeDirective(MaState *state, cchar *key, cchar *value)
         path = stemplate(path, state->route->vars);
         pattern = mprGetPathBase(value);
         includes = mprGlobPathFiles(path, pattern, 0);
+        if (mprGetListLength(includes) == 0 && !optional) {
+            mprLog("error appweb config", 0, "Include pattern \"%s\" matches no file. Use IncludeOptional if this is "
+                   "intended. At line %d in %s", value, state->lineNumber, state->filename);
+            return MPR_ERR_CANT_FIND;
+        }
         for (ITERATE_ITEMS(includes, include, next)) {
             if (maParseFile(state, include) < 0) {
                 return MPR_ERR_CANT_OPEN;
@@ -1332,8 +1506,10 @@ static int indexOrderDirective(MaState *state, cchar *key, cchar *value)
     dir->sortField = 0;
     if (scaselessmatch(option, "ascending")) {
         dir->sortOrder = 1;
-    } else {
+    } else if (scaselessmatch(option, "descending")) {
         dir->sortOrder = -1;
+    } else {
+        return configError(state, key);
     }
     if (dir->sortField) {
         dir->sortField = sclone(dir->sortField);
@@ -1375,6 +1551,7 @@ static int ifDirective(MaState *state, cchar *key, cchar *value)
     int cond;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     state->conditional = 1;
     if (state->enabled) {
         if ((cond = conditionalDefinition(state, value)) < 0) {
@@ -1394,6 +1571,21 @@ static int inactivityTimeoutDirective(MaState *state, cchar *key, cchar *value)
     if (!mprGetDebugMode()) {
         httpGraduateLimits(state->route, 0);
         state->route->limits->inactivityTimeout = httpGetTicks(value);
+    }
+    return 0;
+}
+
+
+// Limits read before routing come from the first host's default route on the endpoint. Elsewhere they are refused.
+static int connectionLimit(MaState *state, cchar *key)
+{
+    HttpHost *host;
+
+    host = state->host;
+    if (state->route != host->defaultRoute || (host->parent && !host->defaultEndpoint)) {
+        mprLog("error appweb config", 0, "%s applies to connections and cannot be set inside a Route or a "
+               "VirtualHost without its own Listen. At line %d in %s", key, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
     }
     return 0;
 }
@@ -1421,7 +1613,13 @@ static int limitPacketDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitCacheDirective(MaState *state, cchar *key, cchar *value)
 {
-    mprSetCacheLimits(state->host->responseCache, 0, 0, httpGetNumber(value), 0);
+    ssize size;
+
+    if (httpGetSize(value, &size) < 0) {
+        mprLog("error appweb config", 0, "%s %s does not fit this platform", key, value);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    mprSetCacheLimits(state->host->responseCache, 0, 0, size, 0);
     return 0;
 }
 
@@ -1453,6 +1651,9 @@ static int limitChunkDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitClientsDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpCheckDefense(key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -1467,6 +1668,9 @@ static int limitClientsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitConnectionsDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->connectionsMax = httpGetInt(value);
     return 0;
@@ -1478,8 +1682,8 @@ static int limitConnectionsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitConnectionsPerClientDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (httpCheckDefense(key) < 0) {
-        return MPR_ERR_BAD_SYNTAX;
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
     }
     httpGraduateLimits(state->route, 0);
     state->route->limits->connectionsPerClientMax = httpGetInt(value);
@@ -1506,6 +1710,9 @@ static int limitFrameDirective(MaState *state, cchar *key, cchar *value)
 #if ME_HTTP_HTTP2
     int size;
 
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     size = httpGetInt(value);
     // RFC 9113 4.2: SETTINGS_MAX_FRAME_SIZE lies between 16K and 16M - 1
@@ -1530,6 +1737,9 @@ static int limitFrameDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitKeepAliveDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->keepAliveMax = httpGetInt(value);
     return 0;
@@ -1545,7 +1755,10 @@ static int limitMemoryDirective(MaState *state, cchar *key, cchar *value)
 {
     ssize maxMem;
 
-    maxMem = (ssize) httpGetNumber(value);
+    if (httpGetSize(value, &maxMem) < 0) {
+        mprLog("error appweb config", 0, "%s %s does not fit this platform", key, value);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetMemLimits(maxMem / 100 * 85, maxMem, -1);
     return 0;
 }
@@ -1556,9 +1769,6 @@ static int limitMemoryDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitProcessesDirective(MaState *state, cchar *key, cchar *value)
 {
-    if (httpCheckDefense(key) < 0) {
-        return MPR_ERR_BAD_SYNTAX;
-    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->processMax = httpGetInt(value);
     return 0;
@@ -1570,6 +1780,9 @@ static int limitProcessesDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitRequestsPerClientDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (httpCheckDefense(key) < 0) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -1617,6 +1830,9 @@ static int limitRequestFormCountDirective(MaState *state, cchar *key, cchar *val
  */
 static int limitRequestHeaderLinesDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->headerMax = httpGetInt(value);
     return 0;
@@ -1628,6 +1844,9 @@ static int limitRequestHeaderLinesDirective(MaState *state, cchar *key, cchar *v
  */
 static int limitRequestHeaderDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->headerSize = httpGetInt(value);
     return 0;
@@ -1662,6 +1881,9 @@ static int limitSessionsDirective(MaState *state, cchar *key, cchar *value)
 static int limitStreamsDirective(MaState *state, cchar *key, cchar *value)
 {
 #if ME_HTTP_HTTP2
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->streamsMax = httpGetInt(value);
     state->route->limits->txStreamsMax = httpGetInt(value);
@@ -1678,6 +1900,9 @@ static int limitStreamsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int limitUriDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->uriSize = httpGetInt(value);
     return 0;
@@ -1725,6 +1950,9 @@ static int limitWindowDirective(MaState *state, cchar *key, cchar *value)
 #if ME_HTTP_HTTP2
     int size;
 
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     size = httpGetInt(value);
     if (size > (1024 * 1024)) {
@@ -1774,6 +2002,9 @@ static int listenDirective(MaState *state, cchar *key, cchar *value)
     multiple = address = 0;
     if (!maTokenize(state, value, "%S ?S", &address, &multiple)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if (multiple && !smatch(multiple, "multiple")) {
+        return configError(state, key);
     }
     if (mprParseSocketAddress(address, &ip, &port, NULL, 80) < 0) {
         mprLog("error appweb config", 0, "Bad Listen directive: %s", address);
@@ -1825,6 +2056,9 @@ static int listenSecureDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%S ?S", &address, &multiple)) {
         return MPR_ERR_BAD_SYNTAX;
     }
+    if (multiple && !smatch(multiple, "multiple")) {
+        return configError(state, key);
+    }
     if (mprParseSocketAddress(address, &ip, &port, NULL, 443) < 0) {
         mprLog("error appweb config", 0, "Bad ListenSecure directive: %s", address);
         return -1;
@@ -1837,7 +2071,9 @@ static int listenSecureDirective(MaState *state, cchar *key, cchar *value)
     if (smatch(multiple, "multiple")) {
         endpoint->multiple = 1;
     }
-    checkSsl(state);
+    if (checkSsl(state, 0) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
 
     host = state->host;
     httpAddHostToEndpoint(endpoint, host);
@@ -2052,12 +2288,8 @@ static int memoryPolicyDirective(MaState *state, cchar *key, cchar *value)
         return MPR_ERR_BAD_SYNTAX;
     }
     if (scmp(policy, "restart") == 0) {
-#if VXWORKS
-        flags = MPR_ALLOC_POLICY_RESTART;
-#else
-        /* Appman will restart */
+        // Exit so the supervisor can restart the server
         flags = MPR_ALLOC_POLICY_EXIT;
-#endif
 
     } else if (scmp(policy, "continue") == 0) {
         flags = MPR_ALLOC_POLICY_PRUNE;
@@ -2090,6 +2322,8 @@ static int methodsDirective(MaState *state, cchar *key, cchar *value)
         httpRemoveRouteMethods(state->route, methods);
     } else if (smatch(cmd, "set")) {
         httpSetRouteMethods(state->route, methods);
+    } else {
+        return configError(state, key);
     }
     return 0;
 }
@@ -2154,6 +2388,9 @@ static int optionsDirective(MaState *state, cchar *key, cchar *value)
  */
 static int orderDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     if (scaselesscmp(value, "Allow,Deny") == 0) {
         httpSetAuthOrder(state->auth, HTTP_ALLOW_DENY);
     } else if (scaselesscmp(value, "Deny,Allow") == 0) {
@@ -2254,7 +2491,10 @@ static int redirectDirective(MaState *state, cchar *key, cchar *value)
         httpAddRouteCondition(state->route, "secure", path, HTTP_ROUTE_REDIRECT);
 
     } else {
-        alias = httpCreateAliasRoute(state->route, uri, 0, status);
+        if ((alias = httpCreateAliasRoute(state->route, uri, 0, status)) == 0) {
+            mprLog("error appweb config", 0, "Cannot create Redirect route for %s", uri);
+            return MPR_ERR_BAD_SYNTAX;
+        }
         target = (path) ? sfmt("%d %s", status, path) : code;
         httpSetRouteTarget(alias, "redirect", target);
         httpFinalizeRoute(alias);
@@ -2268,6 +2508,9 @@ static int redirectDirective(MaState *state, cchar *key, cchar *value)
  */
 static int requestParseTimeoutDirective(MaState *state, cchar *key, cchar *value)
 {
+    if (connectionLimit(state, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
     httpGraduateLimits(state->route, 0);
     state->route->limits->requestParseTimeout = httpGetTicks(value);
     return 0;
@@ -2296,6 +2539,26 @@ static int requireDirective(MaState *state, cchar *key, cchar *value)
 
     if (!maTokenize(state, value, "%S ?*", &type, &rest)) {
         return MPR_ERR_BAD_SYNTAX;
+    }
+    if (httpCheckRouteAccessOrder(state->route, key) < 0) {
+        return MPR_ERR_BAD_STATE;
+    }
+#if !ME_COM_ESP
+    if (state->auth->type && !(state->auth->type->flags & HTTP_AUTH_TYPE_CONDITION) &&
+        scaselesscmp(type, "secure") != 0) {
+        // AuthType app leaves authorization to the application, so Require cannot be enforced
+        mprLog("error appweb config", 0, "Require %s is not enforced under AuthType %s: that type leaves access "
+               "control to the application and this server has no application handler. At line %d in %s",
+               type, state->auth->type->name, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_STATE;
+    }
+#endif
+    if ((scaselesscmp(type, "ability") == 0 || scaselesscmp(type, "role") == 0 || scaselesscmp(type, "user") == 0) &&
+        (!rest || *strim(rest, " \t,", MPR_TRIM_BOTH) == '\0')) {
+        /* An empty role or ability requirement would admit every authenticated user */
+        mprLog("error appweb config", 0, "Require %s names nothing. At line %d in %s", type, state->lineNumber,
+               state->filename);
+        return MPR_ERR_BAD_STATE;
     }
     if (scaselesscmp(type, "ability") == 0) {
         httpSetAuthRequiredAbilities(state->auth, rest);
@@ -2348,6 +2611,7 @@ static int rerouteDirective(MaState *state, cchar *key, cchar *value)
     int       not;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         if (!maTokenize(state, value, "%!%S", &not, &pattern)) {
             return MPR_ERR_BAD_SYNTAX;
@@ -2417,10 +2681,12 @@ static int roleDirective(MaState *state, cchar *key, cchar *value)
  */
 static int routeDirective(MaState *state, cchar *key, cchar *value)
 {
-    cchar *pattern;
-    int   not;
+    HttpRoute *parent;
+    cchar     *pattern;
+    int       not;
 
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         if (!maTokenize(state, value, "%!%S", &not, &pattern)) {
             return MPR_ERR_BAD_SYNTAX;
@@ -2429,7 +2695,9 @@ static int routeDirective(MaState *state, cchar *key, cchar *value)
             pattern = sreplace(pattern, "${inherit}", state->route->pattern);
         }
         pattern = httpExpandRouteVars(state->route, pattern);
-        state->route = httpCreateInheritedRoute(state->route);
+        parent = state->route;
+        state->route = httpCreateInheritedRoute(parent);
+        parent->children++;
         if (httpSetRoutePattern(state->route, pattern, not ? HTTP_ROUTE_NOT : 0) < 0) {
             return MPR_ERR_BAD_SYNTAX;
         }
@@ -2472,8 +2740,13 @@ static int scriptAliasDirective(MaState *state, cchar *key, cchar *value)
     if (!handler) {
         handler = "cgiHandler";
     }
-    route = httpCreateAliasRoute(state->route, prefix, path, 0);
-    httpSetRouteHandler(route, handler);
+    if ((route = httpCreateAliasRoute(state->route, prefix, path, 0)) == 0) {
+        mprLog("error appweb config", 0, "Cannot create ScriptAlias route for %s", prefix);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (httpSetRouteHandler(route, handler) < 0) {
+        return MPR_ERR_CANT_FIND;
+    }
     httpSetRouteAliasPattern(route, prefix);
     httpSetRouteTarget(route, "run", "$1");
     httpFinalizeRoute(route);
@@ -2493,12 +2766,28 @@ static int serverNameDirective(MaState *state, cchar *key, cchar *value)
 }
 
 
+// SessionCookie options take true or false. Any other spelling is refused.
+static bool parseSessionCookieBoolean(cchar *option, cchar *value, bool *result)
+{
+    if (scaselessmatch(value, "true")) {
+        *result = 1;
+    } else if (scaselessmatch(value, "false")) {
+        *result = 0;
+    } else {
+        mprLog("error appweb config", 0, "Bad SessionCookie %s value \"%s\". Use true or false", option, value);
+        return 0;
+    }
+    return 1;
+}
+
+
 /*
-    SessionCookie [name=NAME] [visible=true] [persist=true]
+    SessionCookie [name=NAME] [visible=true|false] [persist=true|false] [same=lax|strict|none]
  */
 static int sessionCookieDirective(MaState *state, cchar *key, cchar *value)
 {
     char *options, *option, *ovalue, *tok;
+    bool flag;
 
     if (!maTokenize(state, value, "%*", &options)) {
         return MPR_ERR_BAD_SYNTAX;
@@ -2516,16 +2805,32 @@ static int sessionCookieDirective(MaState *state, cchar *key, cchar *value)
         if (!ovalue || *ovalue == '\0') continue;
 
         if (smatch(option, "visible")) {
-            httpSetRouteSessionVisibility(state->route, scaselessmatch(ovalue, "true"));
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteSessionVisibility(state->route, flag);
 
         } else if (smatch(option, "name")) {
             httpSetRouteCookie(state->route, ovalue);
 
         } else if (smatch(option, "persist")) {
-            httpSetRouteCookiePersist(state->route, smatch(ovalue, "true"));
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteCookiePersist(state->route, flag);
+
+        } else if (smatch(option, "secure")) {
+            if (!parseSessionCookieBoolean(option, ovalue, &flag)) {
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetRouteCookieSecure(state->route, flag);
 
         } else if (smatch(option, "same")) {
-            httpSetRouteCookieSame(state->route, ovalue);
+            if (httpSetRouteCookieSame(state->route, ovalue) < 0) {
+                mprLog("error appweb config", 0, "Bad SessionCookie same value \"%s\". Use lax, strict or none",
+                       ovalue);
+                return MPR_ERR_BAD_SYNTAX;
+            }
 
         } else {
             mprLog("error appweb config", 0, "Unknown SessionCookie option %s", option);
@@ -2635,44 +2940,62 @@ static int sourceDirective(MaState *state, cchar *key, cchar *value)
 
 #if ME_COM_SSL
 
-static void checkSsl(MaState *state)
+static int checkSsl(MaState *state, bool modify)
 {
     HttpRoute *route, *parent;
+    MprList   *inherited;
     int       server;
 
     route = state->route;
     parent = route->parent;
+    inherited = state->top->inheritedSsl;
 
-    /*
-        Inside <ProxyConfig> the object being built is the client side of the connection to the
-        backend, so it takes the client defaults: verify the peer, verify the issuer, and load the
-        system root bundle. A proxy client SSL object does not inherit the enclosing route's listener
-        identity.
-     */
+    // Inside <ProxyConfig> the SSL object is the client side of the backend connection and takes client defaults
     server = (state->flags & MA_PARSE_PROXY_CLIENT) ? 0 : 1;
 
+    if (server && route != state->host->defaultRoute) {
+        /* The handshake applies only the host's TLS policy */
+        mprLog("error appweb config", 0, "SSL directives configure a host and are not valid inside a Route. "
+               "At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (route->ssl == 0) {
         if (server && parent && parent->ssl) {
             route->ssl = mprCloneSsl(parent->ssl);
+            mprAddItem(inherited, parent->ssl);
         } else {
             route->ssl = mprCreateSsl(server);
         }
-    } else {
-        if (server && parent && route->ssl == parent->ssl) {
-            route->ssl = mprCloneSsl(parent->ssl);
-        }
+    } else if (server && parent && route->ssl == parent->ssl) {
+        route->ssl = mprCloneSsl(parent->ssl);
+        mprAddItem(inherited, parent->ssl);
+
+    } else if (server && modify && mprLookupItem(inherited, route->ssl) >= 0) {
+        // Virtual hosts inherit TLS settings at creation, so later changes would apply only to the parent
+        mprLog("error appweb config", 0, "SSL directive follows a VirtualHost that inherited this host's TLS "
+               "configuration. Move it before the <VirtualHost> block. At line %d in %s",
+               state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
     }
+    return 0;
 }
 
 
 static int sslCaCertificatePathDirective(MaState *state, cchar *key, cchar *value)
 {
+#if !ME_COM_OPENSSL
+    mprLog("error appweb config", 0, "SSLCACertificatePath %s is supported by the OpenSSL provider only. "
+           "Use SSLCACertificateFile with a bundle", value);
+    return MPR_ERR_BAD_STATE;
+#else
     char *path;
 
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2680,6 +3003,7 @@ static int sslCaCertificatePathDirective(MaState *state, cchar *key, cchar *valu
     }
     mprSetSslCaPath(state->route->ssl, path);
     return 0;
+#endif
 }
 
 
@@ -2690,7 +3014,9 @@ static int sslCaCertificateFileDirective(MaState *state, cchar *key, cchar *valu
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2711,7 +3037,9 @@ static int sslCaRevocationFileDirective(MaState *state, cchar *key, cchar *value
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2731,7 +3059,9 @@ static int sslCaRevocationFileDirective(MaState *state, cchar *key, cchar *value
  */
 static int sslCaRevocationCheckDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (smatch(value, "chain")) {
         mprSetSslRevokeChain(state->route->ssl, 1);
     } else if (smatch(value, "leaf")) {
@@ -2751,7 +3081,9 @@ static int sslCertificateFileDirective(MaState *state, cchar *key, cchar *value)
     if (!maTokenize(state, value, "%P", &path)) {
         return MPR_ERR_BAD_SYNTAX;
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     path = mprJoinPath(state->configDir, httpExpandRouteVars(state->route, path));
     if (!mprPathExists(path, R_OK)) {
         mprLog("error ssl", 0, "Cannot locate %s", path);
@@ -2778,7 +3110,9 @@ static int sslCertificateKeyFileDirective(MaState *state, cchar *key, cchar *val
             return MPR_ERR_CANT_FIND;
         }
     }
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetSslKeyFile(state->route->ssl, path);
     return 0;
 }
@@ -2788,7 +3122,9 @@ static int sslCipherSuiteDirective(MaState *state, cchar *key, cchar *value)
 {
     cchar *cipher;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if ((cipher = mprGetSslInsecureCipher(value)) != 0) {
         mprLog("error appweb config", 0, "Insecure cipher \"%s\" is not permitted", cipher);
         return MPR_ERR_BAD_SYNTAX;
@@ -2803,11 +3139,17 @@ static int sslCipherSuiteDirective(MaState *state, cchar *key, cchar *value)
  */
 static int sslVerifyClientDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (smatch(value, "on")) {
         value = "require";
     } else if (smatch(value, "off")) {
         value = "none";
+    }
+    if (!smatch(value, "none") && !smatch(value, "optional") && !smatch(value, "require")) {
+        mprLog("error appweb config", 0, "Unknown SSLVerifyClient value \"%s\". Use none, optional or require.", value);
+        return MPR_ERR_BAD_SYNTAX;
     }
     mprVerifySslPeer(state->route->ssl, value);
     return 0;
@@ -2817,10 +3159,21 @@ static int sslVerifyClientDirective(MaState *state, cchar *key, cchar *value)
 /*
     SSLVerifyDepth N
  */
+#define MA_MAX_SSL_DEPTH 100                /* Longest certificate chain a listener will verify */
+
 static int sslVerifyDepthDirective(MaState *state, cchar *key, cchar *value)
 {
-    checkSsl(state);
-    mprVerifySslDepth(state->route->ssl, (int) stoi(value));
+    int64 depth;
+
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (!snumber(value) || (depth = stoi(value)) < 0 || depth > MA_MAX_SSL_DEPTH) {
+        mprLog("error appweb config", 0, "Bad SSLVerifyDepth value \"%s\". Use a number from 0 to %d.", value,
+               MA_MAX_SSL_DEPTH);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    mprVerifySslDepth(state->route->ssl, (int) depth);
     return 0;
 }
 
@@ -2832,7 +3185,9 @@ static int sslVerifyIssuerDirective(MaState *state, cchar *key, cchar *value)
 {
     bool on;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (!maTokenize(state, value, "%B", &on)) {
         return MPR_ERR_BAD_SYNTAX;
     }
@@ -2849,7 +3204,9 @@ static int sslProtocolDirective(MaState *state, cchar *key, cchar *value)
     char *word, *tok;
     int  mask, protoMask;
 
-    checkSsl(state);
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     protoMask = 0;
     word = stok(sclone(value), " \t", &tok);
     while (word) {
@@ -2892,8 +3249,19 @@ static int sslProtocolDirective(MaState *state, cchar *key, cchar *value)
         } else if (scaselesscmp(word, "ALL") == 0) {
             protoMask &= ~(MPR_PROTO_ALL & ~mask);
             protoMask |= (MPR_PROTO_ALL & mask);
+
+        } else {
+            mprLog("error appweb config", 0, "Unknown SSLProtocol value \"%s\". At line %d in %s", word,
+                   state->lineNumber, state->filename);
+            return MPR_ERR_BAD_SYNTAX;
         }
         word = stok(0, " \t", &tok);
+    }
+    if (!(protoMask & (MPR_PROTO_TLSV1_2 | MPR_PROTO_TLSV1_3))) {
+        /* Older protocols are refused by both providers */
+        mprLog("error appweb config", 0, "SSLProtocol enables no supported protocol: TLSv1.2 or TLSv1.3 is required. "
+               "At line %d in %s", state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
     }
     mprSetSslProtocols(state->route->ssl, protoMask);
     return 0;
@@ -2912,8 +3280,16 @@ static int sslPreload(MaState *state, cchar *key, cchar *value)
 
 static int sslEngine(MaState *state, cchar *key, cchar *value)
 {
+#if !ME_COM_OPENSSL
+    mprLog("error appweb config", 0, "SSLEngine is supported by the OpenSSL provider only");
+    return MPR_ERR_BAD_STATE;
+#else
+    if (checkSsl(state, 1) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     mprSetSslDevice(state->route->ssl, value);
     return 0;
+#endif
 }
 #endif /* ME_COM_SSL */
 
@@ -3008,13 +3384,18 @@ static int traceDirective(MaState *state, cchar *key, cchar *value)
 
 PUBLIC int maTraceDirective(MaState *state, HttpTrace *trace, cchar *key, cchar *value)
 {
-    char *option, *ovalue, *tok;
+    char  *option, *ovalue, *tok;
+    ssize size;
 
     for (option = stok(sclone(value), " \t", &tok); option; option = stok(0, " \t", &tok)) {
         option = ssplit(option, " =\t,", &ovalue);
         ovalue = strim(ovalue, "\"'", MPR_TRIM_BOTH);
         if (smatch(option, "content")) {
-            httpSetTraceContentSize(trace, (ssize) httpGetNumber(ovalue));
+            if (httpGetSize(ovalue, &size) < 0) {
+                mprLog("error appweb config", 0, "%s content %s does not fit this platform", key, ovalue);
+                return MPR_ERR_BAD_SYNTAX;
+            }
+            httpSetTraceContentSize(trace, size);
         } else {
             httpSetTraceEventLevel(trace, option, atoi(ovalue));
         }
@@ -3080,7 +3461,10 @@ PUBLIC int maTraceLogDirective(MaState *state, HttpTrace *trace, cchar *key, cch
                 level = (int) stoi(ovalue);
 
             } else if (smatch(option, "size")) {
-                size = (ssize) httpGetNumber(ovalue);
+                if (httpGetSize(ovalue, &size) < 0) {
+                    mprLog("error appweb config", 0, "%s size %s does not fit this platform", key, ovalue);
+                    return MPR_ERR_BAD_SYNTAX;
+                }
 
             } else if (smatch(option, "formatter")) {
                 formatter = ovalue;
@@ -3210,13 +3594,18 @@ static int userAccountDirective(MaState *state, cchar *key, cchar *value)
  */
 static int virtualHostDirective(MaState *state, cchar *key, cchar *value)
 {
+    HttpRoute *parent;
+
     state = maPushState(state);
+    state->block = sclone(key + 1);
     if (state->enabled) {
         /*
             Inherit the current default route configuration (only)
             Other routes are not inherited due to the reset routes below
          */
-        state->route = httpCreateInheritedRoute(httpGetHostDefaultRoute(state->host));
+        parent = httpGetHostDefaultRoute(state->host);
+        state->route = httpCreateInheritedRoute(parent);
+        parent->children++;
         state->auth = state->route->auth;
         state->host = httpCloneHost(state->host);
         httpSetRouteHost(state->route, state->host);
@@ -3248,6 +3637,9 @@ static int closeVirtualHostDirective(MaState *state, cchar *key, cchar *value)
     char         *addresses, *tok;
     int          port;
 
+    if (maCheckBlockClose(state, key) < 0) {
+        return MPR_ERR_BAD_SYNTAX;
+    }
     if (state->enabled) {
         if (state->endpoints && *state->endpoints) {
             for (addresses = sclone(state->endpoints); (address = stok(addresses, " \t,", &tok)) != 0 ;
@@ -3265,7 +3657,7 @@ static int closeVirtualHostDirective(MaState *state, cchar *key, cchar *value)
             }
         }
     }
-    closeDirective(state, key, value);
+    closeBlock(state);
     return 0;
 }
 
@@ -3325,7 +3717,12 @@ static int limitWebSocketsPacketDirective(MaState *state, cchar *key, cchar *val
  */
 static int uploadDirDirective(MaState *state, cchar *key, cchar *value)
 {
-    httpSetRouteUploadDir(state->route, httpMakePath(state->route, state->configDir, value));
+    cchar *path;
+
+    path = httpMakePath(state->route, state->configDir, value);
+    httpSetRouteUploadDir(state->route, path);
+    // Publish the absolute path: a CGI program runs in its script's directory, where the relative form does not resolve
+    httpSetRouteVar(state->route, "UPLOAD_DIR", path);
     return 0;
 }
 
@@ -3459,9 +3856,7 @@ static int conditionalDefinition(MaState *state, cchar *key)
 #if ME_UNIX_LIKE
             result = ME_COM_FAST;
 #else
-            /*
-                The FastCGI and proxy handlers are on Unix only.
-             */
+            // FastCGI and proxy are Unix only
             result = 0;
 #endif
 
@@ -3493,6 +3888,10 @@ static int conditionalDefinition(MaState *state, cchar *key)
 
         } else if (scaselessmatch(key, "BASIC")) {
             result = ME_HTTP_BASIC;
+        } else if (scaselessmatch(key, "CACHE")) {
+            result = ME_HTTP_CACHE;
+        } else if (scaselessmatch(key, "DEFENSE")) {
+            result = ME_HTTP_DEFENSE;
         } else if (scaselessmatch(key, "DIGEST")) {
             result = ME_HTTP_DIGEST;
         } else if (scaselessmatch(key, "DIR")) {
@@ -3500,7 +3899,6 @@ static int conditionalDefinition(MaState *state, cchar *key)
         } else if (scaselessmatch(key, "HTTP2")) {
             result = ME_HTTP_HTTP2;
         } else if (scaselessmatch(key, "PAM")) {
-            //  The guard the PAM auth store is compiled under
             result = ME_COMPILER_HAS_PAM && ME_HTTP_PAM;
         } else if (scaselessmatch(key, "UPLOAD")) {
             result = ME_HTTP_UPLOAD;
@@ -3599,6 +3997,7 @@ static MaState *createState(void)
     state->enabled = 1;
     state->lineNumber = 0;
     state->auth = state->route->auth;
+    state->inheritedSsl = mprCreateList(0, 0);
     return state;
 }
 
@@ -3627,6 +4026,22 @@ PUBLIC MaState *maPushState(MaState *prev)
 }
 
 
+PUBLIC int maCheckBlockClose(MaState *state, cchar *key)
+{
+    if (state->prev == 0 || state->block == 0) {
+        mprLog("error appweb config", 0, "Too many closing blocks. At line %d in %s", state->lineNumber,
+               state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    if (!scaselessmatch(key + 2, state->block)) {
+        mprLog("error appweb config", 0, "Mismatched block end \"%s>\" closes \"<%s\". At line %d in %s",
+               key, state->block, state->lineNumber, state->filename);
+        return MPR_ERR_BAD_SYNTAX;
+    }
+    return 0;
+}
+
+
 PUBLIC MaState *maPopState(MaState *state)
 {
     if (state->prev == 0) {
@@ -3652,10 +4067,12 @@ static void manageState(MaState *state, int flags)
         mprMark(state->configDir);
         mprMark(state->filename);
         mprMark(state->endpoints);
+        mprMark(state->block);
         mprMark(state->prev);
         mprMark(state->top);
         mprMark(state->current);
         mprMark(state->data);
+        mprMark(state->inheritedSsl);
     }
 }
 
@@ -3844,6 +4261,7 @@ static int parseInit(void)
     maAddDirective("IgnoreEncodingErrors", ignoreEncodingErrorsDirective);
     maAddDirective("InactivityTimeout", inactivityTimeoutDirective);
     maAddDirective("Include", includeDirective);
+    maAddDirective("IncludeOptional", includeDirective);
     maAddDirective("LimitCache", limitCacheDirective);
     maAddDirective("LimitCacheItem", limitCacheItemDirective);
     maAddDirective("LimitChunk", limitChunkDirective);

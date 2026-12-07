@@ -96,8 +96,23 @@
 #ifndef ME_MPR_SSL_CACHE_SIZE
     #define ME_MPR_SSL_CACHE_SIZE        512
 #endif
+/*
+    Colon separated TLS key exchange groups in OpenSSL names, most preferred first. OpenSSL only. Empty for the
+    default: X25519MLKEM768 (hybrid post-quantum, OpenSSL 3.5 or later), X25519, P-256, X448, P-384 and P-521.
+ */
+#ifndef ME_MPR_SSL_GROUPS
+    #define ME_MPR_SSL_GROUPS            ""
+#endif
 #ifndef ME_MPR_SSL_HANDSHAKES
     #define ME_MPR_SSL_HANDSHAKES        3
+#endif
+/*
+    Set to 1 to let the OpenSSL provider load the library's default openssl.cnf (and any provider or engine it names)
+    when it initializes. Off by default because the file is outside this product's control and is read before the
+    server drops privilege.
+ */
+#ifndef ME_MPR_SSL_LOAD_CONFIG
+    #define ME_MPR_SSL_LOAD_CONFIG       0
 #endif
 #ifndef ME_MPR_SSL_LOG_LEVEL
     #define ME_MPR_SSL_LOG_LEVEL         3
@@ -162,10 +177,8 @@
 /********************************** Includes **********************************/
 
 /*
-    MPR has no OS adaptation layer for FreeRTOS/ESP32. The rejection belongs here rather than in
-    osdep.h, which is shared with products that do support the target, and it must precede osdep.h
-    because that header includes FreeRTOS.h. osdep.h's detection is therefore repeated: ME_OS_FREERTOS
-    is not defined yet, so its value 19 is written out and the macros osdep.h keys on are tested here.
+    MPR has no OS adaptation layer for FreeRTOS/ESP32. Reject it before osdep.h, which includes FreeRTOS.h. The
+    detection is repeated here because ME_OS_FREERTOS (19) is not defined yet.
  */
 #if defined(ESP_PLATFORM) || defined(INC_FREERTOS_H) || defined(FREERTOS_CONFIG_H) || defined(FREERTOS) || \
     (defined(ME_OS_TYPE) && ME_OS_TYPE == 19)
@@ -231,6 +244,9 @@ struct  MprXml;
     #else
         #define ME_MPR_DEBUG_LOGGING     0
     #endif
+#endif
+#ifndef ME_MPR_CMD_PIPE_SIZE
+    #define ME_MPR_CMD_PIPE_SIZE         (256 * 1024) /**< Windows command pipe buffer size */
 #endif
 #ifndef ME_MPR_ASSERT_FATAL
     #define ME_MPR_ASSERT_FATAL          0 /**< Abort after logging a failed assert (needs ME_MPR_DEBUG_LOGGING) */
@@ -498,6 +514,15 @@ typedef pthread_t MprOsThread;
 typedef int64 MprOsThread;
 #else
 typedef int MprOsThread;
+#endif
+
+/**
+    Process identifier of a command. A VxWorks command is a task and its id is pointer sized (TASK_ID).
+ */
+#if VXWORKS
+typedef TASK_ID MprPid;
+#else
+typedef int MprPid;
 #endif
 
 /**
@@ -1303,7 +1328,7 @@ typedef void (*MprManager)(void *ptr, int flags);
 #define MPR_TRACK_NAMES 8                   /* Length of collision chain */
 
 typedef struct MprLocationStats {
-    size_t total;                           /* Total allocations for this location */
+    uint64 total;                           /* Total allocations for this location */
     int count;                              /* Count of allocations for this location */
     cchar *names[MPR_TRACK_NAMES];          /* Manager names */
 } MprLocationStats;
@@ -4403,6 +4428,18 @@ PUBLIC void mprCreateLogService(void);
 PUBLIC int mprBackupLog(cchar *path, int count);
 
 /**
+    Open a log file, refusing a path that is a symbolic link, a hard link or not a regular file
+    @description Use for any log opened with privilege in a directory a less privileged account may write.
+        O_TRUNC is applied only after the file is verified. A new file is created with mode 0600.
+    @param path Log filename
+    @param mode Open flags (O_CREAT, O_WRONLY, O_APPEND, O_TRUNC, ...)
+    @return The open file, or null with errno set (EMLINK when the path names a link or a non-regular file)
+    @ingroup MprLog
+    @stability Evolving
+ */
+PUBLIC struct MprFile *mprOpenLogFile(cchar *path, int mode);
+
+/**
     Default MPR log handler
     @param tags Descriptive tag words to classify this message.
     @param level Logging level for this message. The level is 0-5 with five being the most verbose.
@@ -6865,9 +6902,7 @@ PUBLIC void mprXmlSetParserHandler(MprXml *xp, MprXmlHandler h);
 /******************************** JSON ****************************************/
 /**
     Maximum JSON nesting depth accepted when parsing and serializing
-    @description The parser is recursive descent and recurses on each opening brace or bracket before any
-        matching close is required, so a run of open brackets alone can drive it arbitrarily deep. This bounds
-        the recursion in both directions and is deeper than any legitimate configuration file or request.
+    @description The parser is recursive descent, so this bounds recursion when parsing and serializing.
  */
 #ifndef ME_MAX_JSON_DEPTH
     #define ME_MAX_JSON_DEPTH 64
@@ -6875,10 +6910,8 @@ PUBLIC void mprXmlSetParserHandler(MprXml *xp, MprXmlHandler h);
 
 /**
     Maximum number of elements accepted in a single JSON document
-    @description A flat array is one level deep and its elements form a single sibling chain, which garbage
-        collection marks by recursing once per element, so a long chain exhausts the marking thread's stack.
-        This bounds the document while it is being parsed, so an oversized one is refused rather than built
-        and then fatal to collect. Generous for a configuration file or an API body.
+    @description Bounds the sibling chain that garbage collection marks, so an oversized document is refused while
+        parsing.
  */
 #ifndef ME_MAX_JSON_NODES
     #define ME_MAX_JSON_NODES 4096
@@ -7237,6 +7270,21 @@ PUBLIC MprJson *mprParseJson(cchar *str);
     @internal
  */
 PUBLIC MprJson *mprParseJsonEx(cchar *str, MprJsonCallback *callback, void *data, MprJson *obj, cchar **errorMsg);
+
+/**
+    Store a parsed JSON value as a property.
+    @description This is the setValue callback the parser uses when #MprJsonCallback.setValue is not supplied. A
+        caller that supplies its own setValue callback to #mprParseJsonEx, to count or filter the values as they are
+        parsed, calls this to store each value it accepts.
+    @param parser JSON parser.
+    @param obj Object or array receiving the value.
+    @param name Allocated property name, owned by the value once stored. NULL for an array element.
+    @param child Parsed value.
+    @return Zero if successful, otherwise a negative MPR error code.
+    @ingroup MprJson
+    @stability Evolving
+ */
+PUBLIC int mprJsonSetValue(struct MprJsonParser *parser, MprJson *obj, cchar *name, MprJson *child);
 
 /**
     Parse a JSON string into an existing object
@@ -8852,7 +8900,8 @@ PUBLIC void mprSetSslCiphers(MprSsl *ssl, cchar *ciphers);
 
 /**
     Set the SSL Engine to use
-    @param ssl SSL instance returned from #mprCreateSsl
+    @description This call is ignored if the ssl instance is null.
+    @param ssl SSL instance returned from #mprCreateSsl. May be null.
     @param device Engine name
     @ingroup MprSsl
     @stability Stable
@@ -8939,7 +8988,9 @@ PUBLIC void mprSetSslRevoke(struct MprSsl *ssl, cchar *revoke);
         revocation list, so a certificate issued by a revoked intermediate is rejected. This requires a
         revocation list to be available for each certificate authority in the chain. When disabled, only the
         peer (leaf) certificate is checked. Has no effect unless a revocation list is defined via
- #mprSetSslRevoke. OpenSSL only. MbedTLS always checks the full chain.
+        #mprSetSslRevoke. Both providers honour it: with a list configured, a certificate whose issuer has no
+        list is refused rather than accepted with its revocation status unknown, for the peer certificate
+        always and for every certificate in the chain when this is enabled.
     @param ssl SSL instance returned from #mprCreateSsl
     @param on Set to true to check the full chain, false to check only the peer certificate
     @ingroup MprSsl
@@ -8981,10 +9032,10 @@ PUBLIC void mprVerifySslIssuer(struct MprSsl *ssl, bool on);
 /**
     Require verification of peer certificates
     @description Peer verification controls whether a peer certificate is requested and required. Servers default to
-        none and clients to required. Whether the certificate must chain to a trusted issuer is controlled separately
+        none and clients to require. Whether the certificate must chain to a trusted issuer is controlled separately
         by #mprVerifySslIssuer.
     @param ssl SSL instance returned from #mprCreateSsl
-    @param mode Set to none, optional or required.
+    @param mode Set to none, optional or require. Any other value requires a certificate.
     @ingroup MprSsl
     @stability Evolving
  */
@@ -9612,8 +9663,8 @@ typedef struct MprCmdFile {
  */
 typedef struct MprCmd {
     cchar *program;                     /**< Program path name */
-    int pid;                            /**< Process ID of the created process */
-    int originalPid;                    /**< Persistent copy of the pid */
+    MprPid pid;                         /**< Process ID of the created process */
+    MprPid originalPid;                 /**< Persistent copy of the pid */
     int status;                         /**< Command exit status */
     int flags;                          /**< Control flags (userFlags not here) */
     int eofCount;                       /**< Count of end-of-files */
@@ -9644,6 +9695,7 @@ typedef struct MprCmd {
     char *command;                      /**< Windows command line */
     HANDLE thread;                      /**< Handle of the primary thread for the created process */
     HANDLE process;                     /**< Process handle for the created process */
+    HANDLE job;                         /**< Job object holding the process tree (MPR_CMD_NEW_SESSION) */
 #endif
 
 #if VXWORKS
@@ -9859,7 +9911,8 @@ PUBLIC int mprRun(MprDispatcher *dispatcher, cchar *command, cchar *input, char 
     @param timeout Time in milliseconds to wait for the command to complete and exit.
     @param flags Flags to modify execution. Valid flags are:
         MPR_CMD_NEW_SESSION     Create a new session on Unix. The command leads its own process group, and
-                                mprStopCmd signals the whole group.
+                                mprStopCmd signals the whole group. On Windows the command runs in a job object:
+                                mprStopCmd terminates every process in it, and so does the command's exit.
         MPR_CMD_SHOW            Show the commands window on Windows
         MPR_CMD_IN              Connect to stdin
         MPR_CMD_OUT             Capture stdout
@@ -9886,7 +9939,8 @@ PUBLIC int mprRunCmd(MprCmd *cmd, cchar *command, cchar **envp, cchar *in, char 
     @param timeout Time in milliseconds to wait for the command to complete and exit.
     @param flags Flags to modify execution. Valid flags are:
         MPR_CMD_NEW_SESSION     Create a new session on Unix. The command leads its own process group, and
-                                mprStopCmd signals the whole group.
+                                mprStopCmd signals the whole group. On Windows the command runs in a job object:
+                                mprStopCmd terminates every process in it, and so does the command's exit.
         MPR_CMD_SHOW            Show the commands window on Windows
         MPR_CMD_IN              Connect to stdin
         MPR_CMD_OUT             Capture stdout
@@ -9972,7 +10026,8 @@ PUBLIC void mprSetCmdSearchPath(MprCmd *cmd, cchar *search);
         must be null terminated.
     @param flags Flags to modify execution. Valid flags are:
         MPR_CMD_NEW_SESSION     Create a new session on Unix. The command leads its own process group, and
-                                mprStopCmd signals the whole group.
+                                mprStopCmd signals the whole group. On Windows the command runs in a job object:
+                                mprStopCmd terminates every process in it, and so does the command's exit.
         MPR_CMD_SHOW            Show the commands window on Windows
         MPR_CMD_IN              Connect to stdin
     @return Zero if successful. Otherwise a negative MPR error code.
@@ -10228,6 +10283,9 @@ PUBLIC void mprSetCacheNotify(MprCache *cache, MprCacheProc notify);
 
 /**
     Set the cache resource limits
+    @description The key and memory limits are enforced as each item is written: a write that takes the cache over
+        a limit evicts the least recently accessed items, expired items first, until it is within the limit again.
+        The item just written is kept even if it alone exceeds the memory limit.
     @param cache The cache instance object returned from #mprCreateCache.
     @param keys Set the maximum number of keys the cache can store
     @param lifespan Set the default lifespan for cache items in milliseconds
@@ -10926,7 +10984,7 @@ PUBLIC int mprParseArgs(char *command, char **argv, int maxArgs);
     exits rather than returning. The application restarts with the current user and group, so one that has
     dropped privileges cannot reacquire them. To run terminators first, use mprShutdown with MPR_EXIT_RESTART.
     \n\n
-    If the application is started via a monitoring launch daemon such as launchd or appman, the application should not
+    If the application is started via a monitoring launch daemon such as launchd or watchdog, the application should not
        use
     this API, but rather defer to the launch daemon to restart the application. In that case, the application should
        simply
@@ -11206,7 +11264,7 @@ PUBLIC int mprStartEventsThread(void);
     \n\n
     Define the MPR_EXIT_RESTART flag for the application to automatically restart after exiting. Do not use this option
        if
-    the application is using a watchdog/angel process to automatically restart the application (such as appman by
+    the application is using a watchdog/angel process to automatically restart the application (such as watchdog by
        appweb).
     @param status Proposed exit status to use when the application exits. See #mprGetExitStatus.
     @param timeout Exit timeout in milliseconds to wait for current requests to complete. If set to -1, for the default

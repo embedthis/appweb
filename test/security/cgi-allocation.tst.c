@@ -1,8 +1,5 @@
 /*
-    cgi-allocation.tst.c - Failed handler allocation must release its process-limit reservation.
-
-    Include the real handler with only its object allocator intercepted. The monitor, queues and
-    error handling use the linked library. No production fault-injection interface is needed.
+    cgi-allocation.tst.c - CGI process slots are reserved only when the program starts, and always released.
  */
 
 #include "testme.h"
@@ -81,12 +78,25 @@ int main(int argc, char **argv)
     count = httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 0);
     teqi(count, 0, "successful open and close balance");
 
-    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, stream->limits->processMax);
+    teqi(HTTP->activeProcesses, 0, "server-wide process count balances");
+
+    //  Opening takes no slot, so a request still receiving its body does not hold one
+    HTTP->activeProcesses = stream->limits->processMax;
     rc = openCgi(q);
-    teqi(rc, MPR_ERR_CANT_OPEN, "concurrent process limit is still enforced");
+    teqi(rc, 0, "open takes no process slot");
+    teqi(HTTP->activeProcesses, stream->limits->processMax, "open leaves the server-wide count alone");
+
+    //  The limit is enforced when the program is started
+    ttrue(!reserveCgiProcess(stream), "concurrent process limit is still enforced");
+    teqi(HTTP->activeProcesses, stream->limits->processMax, "refused reservation does not consume another slot");
     count = httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, 0);
-    teqi(count, stream->limits->processMax, "refused open does not consume another slot");
-    httpMonitorEvent(stream, HTTP_COUNTER_ACTIVE_PROCESSES, -count);
+    teqi(count, 0, "refused reservation leaves the client counter alone");
+    if (rc == 0) {
+        closeCgi(q);
+        q->queueData = pair->queueData = 0;
+    }
+    teqi(HTTP->activeProcesses, stream->limits->processMax, "closing an unreserved request releases nothing");
+    HTTP->activeProcesses = 0;
     //  Http's list of networks does not retain them, so the net must be destroyed before it is released
     httpDestroyNet(net);
     mprRemoveRoot(pair);

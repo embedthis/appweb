@@ -34,6 +34,8 @@ let count = sizes[tdepth()] * 1024
 
 // Streaming POST with write() + finalize()
 http.uri = HTTP + "/fast-bin/fastProgram"
+//  A gateway holds a body of undeclared length only up to LimitRequestForm, so declare it
+http.bodyLength = count * buf.length
 await http.connect('POST')
 let written = 0
 for (let i = 0; i < count; i++) {
